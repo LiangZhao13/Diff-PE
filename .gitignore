@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Compiled C++ shared libs
+*.so
+*.o
+*.a
+
+# Raw heavy datasets & archives
+data/raw/
+*.sio
+*.sio.gz
+*.mseed
+*.zip
+*.tar
+*.tar.gz
+*.hdf5
+*.h5
+
+# Keep processed lightweight caches only if needed; ignore huge caches if any
+*.tmp
+.DS_Store
+.pytest_cache/
