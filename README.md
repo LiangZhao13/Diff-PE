@@ -17,28 +17,43 @@
 - [`diff_pe/losses/`](diff_pe/losses/): Cycle-skipping-resistant `wasserstein_1d_loss`, `envelope_correlation_loss`, `bartlett_csdm_loss`, and `profile_likelihood_tl_loss`.
 - [`diff_pe/inference/`](diff_pe/inference/): `MultiFreqContinuationOptimizer`, `SVGDSampler`, `compute_diagonal_laplace_std`, and `summarize_posterior`.
 - [`data_pipelines/`](data_pipelines/): Automated downloaders and feature pipelines for **SWellEx-96 Event S5** (VLA, TLA, HLA-N, HLA-S, 51 CTDs, ETOPO2022) and **OOI Oregon Shelf (80 m) & Slope Base (2900 m)** (64 kHz hydrophones, NOAA AIS ships of opportunity, OOI ERDDAP CTDs, ETOPO2022).
-- [`experiments/`](experiments/): Reproducible Stage 1 sea-trial scripts (`run_swellex96_stage1.py`, `run_ooi_stage1.py`).
-- [`tests/`](tests/): Solver & adjoint verification suite (`test_solver.py`).
+- [`diff_pe/benchmarks/`](diff_pe/benchmarks/): Zero-inverse-crime 2D synthetic slope + submarine knoll + ocean front/ISW + 3-layer seabed + tilt/calibration mismatch benchmark generator (`synthetic_env.py`).
+- [`diff_pe/baselines/`](diff_pe/baselines/): Literature baseline implementations covering vectorized real-coded `SAGA/GA + Powell` (`saga_ga.py`), weak-PDE multi-scale RFF `WavefieldPINN` (`pinn.py`), and unregularized broadband deterministic `AD-PE` (`ad_pe.py`).
+- [`experiments/`](experiments/): Reproducible Stage 1 sea-trial scripts (`run_swellex96_stage1.py`, `run_ooi_stage1.py`) and Stage 2 cross-paradigm benchmark suites (`run_synthetic_stage2.py`, `run_swellex96_bench_stage2.py`).
+- [`tests/`](tests/): Solver & adjoint verification suite (`test_solver.py`) and Stage 2 benchmark/baseline smoke suite (`test_stage2_benchmarks.py`).
 
 ---
 
-## Quickstart & Stage 1 Reproduction
+## Quickstart & Reproduction
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# 1. Verify solver accuracy & Wirtinger adjoint gradients
+# 1. Verify solver accuracy, Wirtinger adjoint gradients & Stage 2 baseline smoke checks
 .venv/bin/python tests/test_solver.py
+.venv/bin/python tests/test_stage2_benchmarks.py
 
-# 2. SWellEx-96 Event S5 4-Array Joint Inversion & UQ (uses cached data/processed/swellex96_s5_multiarray.npz)
+# 2. Stage 1: SWellEx-96 Event S5 4-Array Joint Inversion & UQ (cached data/processed/swellex96_s5_multiarray.npz)
 .venv/bin/python -u experiments/run_swellex96_stage1.py --config prior vla
 .venv/bin/python -u experiments/run_swellex96_stage1.py --config vla_tla
 .venv/bin/python -u experiments/run_swellex96_stage1.py --config 4arr finalize
 
-# 3. OOI Oregon Shelf (80 m) & Slope Base (2908 m) Ships-of-Opportunity Blind Validation & UQ
+# 3. Stage 1: OOI Oregon Shelf (80 m) & Slope Base (2908 m) Ships-of-Opportunity Blind Validation & UQ
 .venv/bin/python -u experiments/run_ooi_stage1.py --station slope
 .venv/bin/python -u experiments/run_ooi_stage1.py --station shelf finalize
+
+# 4. Stage 2 (Suite A): Zero-Inverse-Crime 2D Synthetic Benchmark vs SAGA/GA, Pure PINN, AD-PE
+.venv/bin/python -u experiments/run_synthetic_stage2.py --method prior saga_ga pinn
+.venv/bin/python -u experiments/run_synthetic_stage2.py --method ad_pe
+.venv/bin/python -u experiments/run_synthetic_stage2.py --method diff_pe finalize
+
+# 5. Stage 2 (Suite B): Real SWellEx-96 Event S5 (VLA+TLA) Cross-Paradigm Baseline Comparison
+.venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method saga_ga
+.venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method pinn
+.venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method ad_pe finalize
 ```
 
-Detailed Stage 1 methodology, verified benchmark metrics, real-data lessons learned, and Stage 2/3 roadmap are documented in [`docs/HANDOFF_STAGE1.md`](docs/HANDOFF_STAGE1.md).
+Detailed reports & handoffs:
+- Stage 1 Sea-Trial Verification & Modeling: [`docs/HANDOFF_STAGE1.md`](docs/HANDOFF_STAGE1.md)
+- Stage 2 Cross-Paradigm Benchmarks & Literature Comparison (中文报告): [`docs/HANDOFF_STAGE2.md`](docs/HANDOFF_STAGE2.md)

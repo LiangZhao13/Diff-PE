@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -29,7 +30,7 @@ class MultiFreqContinuationOptimizer:
 
     def __init__(
         self,
-        params_fn: Callable[[], List[torch.nn.Parameter]],
+        params_fn: Callable[[], Union[List[torch.nn.Parameter], List[Dict[str, Any]]]],
         eval_step_fn: Callable[[ContinuationStage], Tuple[torch.Tensor, Dict[str, float]]],
         on_stage_start: Optional[Callable[[ContinuationStage], None]] = None,
         grad_clip: float = 5.0,
@@ -51,12 +52,34 @@ class MultiFreqContinuationOptimizer:
             if self.on_stage_start is not None:
                 self.on_stage_start(stage)
 
-            params = [p for p in self.params_fn() if p.requires_grad]
-            if not params:
+            raw_items = self.params_fn()
+            if not raw_items:
                 continue
-            opt = torch.optim.Adam(params, lr=stage.lr)
-            sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-                opt, T_max=max(stage.n_iters, 1), eta_min=stage.lr * 0.1
+            if isinstance(raw_items[0], dict):
+                param_groups: List[Dict[str, Any]] = []
+                params: List[torch.nn.Parameter] = []
+                for g in raw_items:
+                    gp = [p for p in g["params"] if p.requires_grad]
+                    if not gp:
+                        continue
+                    g_copy = {k: v for k, v in g.items() if k not in ("params", "lr_scale")}
+                    g_copy["params"] = gp
+                    g_copy["lr"] = stage.lr * float(g.get("lr_scale", 1.0))
+                    param_groups.append(g_copy)
+                    params.extend(gp)
+                if not params:
+                    continue
+                opt = torch.optim.Adam(param_groups)
+            else:
+                params = [p for p in raw_items if p.requires_grad]
+                if not params:
+                    continue
+                opt = torch.optim.Adam(params, lr=stage.lr)
+
+            t_max = max(stage.n_iters, 1)
+            sched = torch.optim.lr_scheduler.LambdaLR(
+                opt,
+                lr_lambda=lambda e, tm=t_max: 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(e, tm) / tm)),
             )
 
             for it in range(stage.n_iters):
