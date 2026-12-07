@@ -12,7 +12,14 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from diff_pe.baselines import UnconstrainedSSPGrid, run_ad_pe_baseline, run_pinn_inversion, run_saga_ga
+from diff_pe.baselines import (
+    UnconstrainedSSPGrid,
+    run_ad_pe_baseline,
+    run_gp_bo,
+    run_pinn_inversion,
+    run_saga_ga,
+    run_turbo,
+)
 from diff_pe.benchmarks import generate_synthetic_slope_front_benchmark
 from diff_pe.losses.hybrid_loss import bartlett_csdm_loss
 from diff_pe.models.inr import GeoacousticFieldINR, PhysicsRegularizedSSP
@@ -22,7 +29,7 @@ from diff_pe.solver.pe_solver import DiffPESolver
 
 def main() -> None:
     cache_p = REPO_ROOT / "data" / "processed" / "synth_slope_front_s2.npz"
-    print("=== [1/4] Build & Verify Zero-Inverse-Crime 2D Benchmark ===")
+    print("=== [1/6] Build & Verify Zero-Inverse-Crime 2D Benchmark ===")
     d = generate_synthetic_slope_front_benchmark(cache_p, seed=2026)
     assert cache_p.exists() and cache_p.stat().st_size < 10_000_000, "Benchmark cache too large or missing"
     h_min, h_max = float(np.min(d["h_bathy_inv"])), float(np.max(d["h_bathy_inv"]))
@@ -48,7 +55,7 @@ def main() -> None:
     R_vla = torch.tensor(d["vla_csdms"][f_idx], dtype=torch.complex64)
     lam_vla = torch.tensor(d["vla_eig_max"][f_idx], dtype=torch.float32)
 
-    print("\n=== [2/4] Smoke Test SAGA/GA Baseline ===")
+    print("\n=== [2/6] Smoke Test SAGA/GA Baseline ===")
     def _eval_batch(X: np.ndarray) -> np.ndarray:
         b = X.shape[0]
         losses = []
@@ -69,11 +76,12 @@ def main() -> None:
                 losses.append(float(lb.item()))
         return np.array(losses)
 
-    sg_res = run_saga_ga(_eval_batch, bounds=[(10.0, 38.0), (1510.0, 1700.0)], x_init=np.array([15.0, 1650.0]), pop_size=6, n_gens=2, powell_maxfev=5, verbose=False)
-    assert np.isfinite(sg_res["best_loss"]) and sg_res["n_forward_evals"] >= 18
+    sg_res = run_saga_ga(_eval_batch, bounds=[(10.0, 38.0), (1510.0, 1700.0)], x_init=np.array([15.0, 1650.0]), pop_size=6, n_gens=3, powell_maxfev=5, max_evals=22, verbose=False)
+    assert np.isfinite(sg_res["best_loss"]) and sg_res["n_forward_evals"] <= 22
+    assert sg_res["pe_eval_time_s"] >= 0.0 and sg_res["elapsed_s"] >= sg_res["pe_eval_time_s"]
     print(f"  SAGA smoke passed: best_x={np.round(sg_res['best_x'], 2)}, loss={sg_res['best_loss']:.4f}, evals={sg_res['n_forward_evals']}")
 
-    print("\n=== [3/4] Smoke Test Pure PINN Baseline ===")
+    print("\n=== [3/6] Smoke Test Pure PINN Baseline ===")
     ssp_p = PhysicsRegularizedSSP(d["z_eof"], d["c_bg"], d["eof_basis"], d["eof_stds"], r_max=4200.0, z_max_water=210.0, range_dependent=False, use_neural_residual=False, dtype=torch.float32)
     geo_p = GeoacousticFieldINR({"h_sed": (15.0, 10.0, 38.0, True), "c_sed_top": (1650.0, 1510.0, 1700.0, True), "dc_sed": (22.0, 0.0, 50.0, False), "rho_sed": (1.78, 1.4, 2.2, False), "alpha_sed": (0.22, 0.02, 0.6, False), "c_base": (1880.0, 1700.0, 2200.0, False), "rho_base": (2.06, 1.8, 2.4, False), "alpha_base": (0.06, 0.01, 0.2, False)}, r_max=4200.0, range_dependent=False, dtype=torch.float32)
     r_ref_np = d["r_inv"]
@@ -89,7 +97,7 @@ def main() -> None:
     assert np.isfinite(pinn_res["pde_residual_rms"]) and pinn_res["pde_residual_rms"] > 0.0
     print(f"  PINN smoke passed: pde_res_rms={pinn_res['pde_residual_rms']:.4e}, pde_res_rel={pinn_res['pde_residual_rel']:.4f}")
 
-    print("\n=== [4/4] Smoke Test Unregularized AD-PE Baseline ===")
+    print("\n=== [4/6] Smoke Test Unregularized AD-PE Baseline ===")
     ssp_ad = UnconstrainedSSPGrid(torch.tensor(d["z_eof"], dtype=torch.float32), torch.tensor(d["c_bg"], dtype=torch.float32), r_max=4200.0, z_max_water=210.0, n_rc=4, n_zc=8, dtype=torch.float32)
     geo_ad = GeoacousticFieldINR({"h_sed": (15.0, 10.0, 38.0, True), "c_sed_top": (1650.0, 1510.0, 1700.0, True), "dc_sed": (22.0, 0.0, 50.0, False), "rho_sed": (1.78, 1.4, 2.2, False), "alpha_sed": (0.22, 0.02, 0.6, False), "c_base": (1880.0, 1700.0, 2200.0, False), "rho_base": (2.06, 1.8, 2.4, False), "alpha_base": (0.06, 0.01, 0.2, False)}, r_max=4200.0, range_dependent=True, dtype=torch.float32)
     def _eval_ad():
@@ -105,7 +113,33 @@ def main() -> None:
     assert ssp_ad.delta_c.grad is not None and torch.norm(ssp_ad.delta_c.grad) > 0
     assert np.isfinite(ad_res["history"][-1]["bartlett"])
     print(f"  AD-PE smoke passed: final_bartlett={ad_res['history'][-1]['bartlett']:.4f}, |grad_delta_c|={torch.norm(ssp_ad.delta_c.grad):.4e}")
-    print("\nALL 4 STAGE-2 BENCHMARK & BASELINE SMOKE CHECKS PASSED!")
+
+    print("\n=== [5/6] Smoke Test GP-BO + PE Baseline ===")
+    gp_res = run_gp_bo(
+        _eval_batch, bounds=[(10.0, 38.0), (1510.0, 1700.0)],
+        x_init=np.array([15.0, 1650.0]), max_evals=12, n_init=6, seed=2026, verbose=False,
+    )
+    assert np.isfinite(gp_res["best_loss"]) and gp_res["n_forward_evals"] == 12
+    assert gp_res["pe_eval_time_s"] >= 0.0 and gp_res["surrogate_time_s"] >= 0.0
+    assert gp_res["elapsed_s"] >= gp_res["pe_eval_time_s"]
+    print(
+        f"  GP-BO smoke passed: best_x={np.round(gp_res['best_x'], 2)}, loss={gp_res['best_loss']:.4f}, "
+        f"evals={gp_res['n_forward_evals']}, pe_t={gp_res['pe_eval_time_s']:.2f}s, gp_t={gp_res['surrogate_time_s']:.2f}s"
+    )
+
+    print("\n=== [6/6] Smoke Test TuRBO + PE Baseline ===")
+    tb_res = run_turbo(
+        _eval_batch, bounds=[(10.0, 38.0), (1510.0, 1700.0)],
+        x_init=np.array([15.0, 1650.0]), max_evals=14, n_init=6, batch_size=4, seed=2026, verbose=False,
+    )
+    assert np.isfinite(tb_res["best_loss"]) and tb_res["n_forward_evals"] == 14
+    assert tb_res["pe_eval_time_s"] >= 0.0 and tb_res["surrogate_time_s"] >= 0.0
+    assert tb_res["elapsed_s"] >= tb_res["pe_eval_time_s"]
+    print(
+        f"  TuRBO smoke passed: best_x={np.round(tb_res['best_x'], 2)}, loss={tb_res['best_loss']:.4f}, "
+        f"evals={tb_res['n_forward_evals']}, pe_t={tb_res['pe_eval_time_s']:.2f}s, gp_t={tb_res['surrogate_time_s']:.2f}s"
+    )
+    print("\nALL 6 STAGE-2 BENCHMARK & BASELINE SMOKE CHECKS PASSED!")
 
 
 if __name__ == "__main__":

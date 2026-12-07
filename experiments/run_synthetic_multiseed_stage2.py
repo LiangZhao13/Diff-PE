@@ -33,14 +33,16 @@ from diff_pe.solver import WaveguideGrid
 from experiments.run_synthetic_stage2 import (
     run_ad_pe_method,
     run_diff_pe_method,
+    run_gp_bo_method,
     run_pinn_method,
     run_prior_method,
     run_saga_method,
+    run_turbo_method,
 )
 
 SEEDS = [2026, 2027, 2028, 2029, 2030]
-METHODS = ["prior", "saga_ga", "pinn", "ad_pe", "diff_pe"]
-BASELINES = ["prior", "saga_ga", "pinn", "ad_pe"]
+METHODS = ["prior", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe", "diff_pe"]
+BASELINES = ["prior", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe"]
 
 METRIC_SPECS = [
     ("ssp_2d_rmse_ms", "lower"),
@@ -130,10 +132,20 @@ def _paired_stats(ours: List[float], base: List[float], direction: str) -> Dict[
 
 
 def generate_multiseed_figure(summary: Dict[str, object], out_path: Path) -> None:
-    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.2))
-    m_labels = ["Prior", "SAGA/GA", "Pure PINN", "AD-PE", "Diff-PE\n(Ours)"]
-    cols = ["#9e9e9e", "#ff7f0e", "#9467bd", "#d62728", "#1f77b4"]
-    x = np.arange(len(METHODS))
+    fig, axes = plt.subplots(1, 3, figsize=(18.5, 5.4))
+    all_specs = [
+        ("prior", "Prior", "#9e9e9e"),
+        ("saga_ga", "SAGA/GA", "#ff7f0e"),
+        ("gp_bo", "GP-BO+PE", "#17becf"),
+        ("turbo", "TuRBO+PE", "#2ca02c"),
+        ("pinn", "Pure PINN", "#9467bd"),
+        ("ad_pe", "AD-PE", "#d62728"),
+        ("diff_pe", "Diff-PE\n(Ours)", "#1f77b4"),
+    ]
+    present = [(k, lbl, col) for k, lbl, col in all_specs if k in summary["per_method"]]
+    p_methods = [k for k, _, _ in present]
+    m_labels = [lbl for _, lbl, _ in present]
+    x = np.arange(len(p_methods))
     rng = np.random.default_rng(7)
 
     # Panel A: 2D SSP, Front/ISW & 2D TL Error (Mean ± Std + Per-Seed Dots)
@@ -145,17 +157,18 @@ def generate_multiseed_figure(summary: Dict[str, object], out_path: Path) -> Non
         ("tl_2d_rmse_db", "#ff7f0e", w, "2D TL RMSE (dB)"),
     ]
     for m_key, col_e, off, lbl_e in err_specs:
-        means = [summary["per_method"][m][m_key]["mean"] for m in METHODS]
-        stds = [summary["per_method"][m][m_key]["std"] for m in METHODS]
-        ax.bar(x + off, means, width=w, yerr=stds, capsize=2.5, color=col_e, alpha=0.82, edgecolor="k", lw=0.4, label=lbl_e)
-        for xi, m in enumerate(METHODS):
+        means = [summary["per_method"][m][m_key]["mean"] for m in p_methods]
+        stds = [summary["per_method"][m][m_key]["std"] for m in p_methods]
+        ax.bar(x + off, means, width=w, yerr=stds, capsize=2.2, color=col_e, alpha=0.82, edgecolor="k", lw=0.4, label=lbl_e)
+        for xi, m in enumerate(p_methods):
             pts = summary["per_method"][m][m_key]["values"]
             jit = rng.uniform(-0.04, 0.04, size=len(pts))
-            ax.scatter(np.full(len(pts), xi + off) + jit, pts, color="k", s=11, zorder=4, alpha=0.7)
-    ax.set_xticks(x); ax.set_xticklabels(m_labels, fontsize=8.5)
+            ax.scatter(np.full(len(pts), xi + off) + jit, pts, color="k", s=10, zorder=4, alpha=0.7)
+    ax.set_xticks(x); ax.set_xticklabels(m_labels, fontsize=8.0)
+    ax.set_ylim(0.0, 8.3)
     ax.set_ylabel("Error (m/s or dB) [5 Seeds Mean ± Std]")
     ax.set_title("Suite A Multi-Seed Field Errors (n=5 Trials)")
-    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.8)
+    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.8, loc="upper right")
 
     # Panel B: Bartlett Generalization (Train, LFO, LRO)
     ax = axes[1]
@@ -165,15 +178,15 @@ def generate_multiseed_figure(summary: Dict[str, object], out_path: Path) -> Non
         ("bartlett_lro", "#c44e52", w, "Blind LRO (3.95 km)"),
     ]
     for b_key, col_b, off, lbl_b in bart_specs:
-        means = [summary["per_method"][m][b_key]["mean"] for m in METHODS]
-        stds = [summary["per_method"][m][b_key]["std"] for m in METHODS]
-        ax.bar(x + off, means, width=w, yerr=stds, capsize=2.5, color=col_b, alpha=0.85, edgecolor="k", lw=0.4, label=lbl_b)
-        for xi, m in enumerate(METHODS):
+        means = [summary["per_method"][m][b_key]["mean"] for m in p_methods]
+        stds = [summary["per_method"][m][b_key]["std"] for m in p_methods]
+        ax.bar(x + off, means, width=w, yerr=stds, capsize=2.2, color=col_b, alpha=0.85, edgecolor="k", lw=0.4, label=lbl_b)
+        for xi, m in enumerate(p_methods):
             pts = summary["per_method"][m][b_key]["values"]
             jit = rng.uniform(-0.04, 0.04, size=len(pts))
-            ax.scatter(np.full(len(pts), xi + off) + jit, pts, color="k", s=11, zorder=4, alpha=0.7)
-    ax.set_xticks(x); ax.set_xticklabels(m_labels, fontsize=8.5)
-    ax.set_ylim(0.0, 1.08)
+            ax.scatter(np.full(len(pts), xi + off) + jit, pts, color="k", s=10, zorder=4, alpha=0.7)
+    ax.set_xticks(x); ax.set_xticklabels(m_labels, fontsize=8.0)
+    ax.set_ylim(0.0, 1.14)
     ax.set_ylabel("Normalized Bartlett Power [Mean ± Std]")
     ax.set_title("Multi-Seed Acoustic Matching & Generalization")
     ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.8, loc="upper left")
@@ -187,13 +200,15 @@ def generate_multiseed_figure(summary: Dict[str, object], out_path: Path) -> Non
         ("bartlett_lro", "LRO\n(+Δ Bart)", "higher"),
     ]
     xp = np.arange(len(pair_metrics))
-    wb = 0.24
-    for bi, (bk, blbl, bcol) in enumerate([
-        ("saga_ga", "vs SAGA/GA", "#ff7f0e"),
-        ("ad_pe", "vs AD-PE", "#d62728"),
-        ("pinn", "vs Pure PINN", "#9467bd"),
-    ]):
-        offs = (bi - 1) * wb
+    pair_specs = [
+        (bk, f"vs {lbl.replace(chr(10), ' ')}", col)
+        for bk, lbl, col in all_specs
+        if bk not in ("prior", "diff_pe") and bk in summary["paired_vs_diff_pe"]
+    ]
+    nb = max(1, len(pair_specs))
+    wb = 0.78 / nb
+    for bi, (bk, blbl, bcol) in enumerate(pair_specs):
+        offs = (bi - 0.5 * (nb - 1)) * wb
         vals_mean, vals_std, all_pts = [], [], []
         for pm_key, _, pdir in pair_metrics:
             ps = summary["paired_vs_diff_pe"][bk][pm_key]
@@ -202,14 +217,15 @@ def generate_multiseed_figure(summary: Dict[str, object], out_path: Path) -> Non
             vals_mean.append(float(np.mean(adv_pts)))
             vals_std.append(float(np.std(adv_pts, ddof=1)))
             all_pts.append(adv_pts)
-        ax.bar(xp + offs, vals_mean, width=wb, yerr=vals_std, capsize=2.5, color=bcol, alpha=0.82, edgecolor="k", lw=0.4, label=blbl)
+        ax.bar(xp + offs, vals_mean, width=wb, yerr=vals_std, capsize=2.0, color=bcol, alpha=0.82, edgecolor="k", lw=0.4, label=blbl)
         for xi, pts in enumerate(all_pts):
-            ax.scatter(np.full(len(pts), xi + offs), pts, color="k", s=12, zorder=4, alpha=0.75)
+            ax.scatter(np.full(len(pts), xi + offs), pts, color="k", s=10, zorder=4, alpha=0.75)
     ax.axhline(0.0, color="k", ls="--", lw=1.0)
     ax.set_xticks(xp); ax.set_xticklabels([lbl for _, lbl, _ in pair_metrics], fontsize=8.5)
+    ax.set_ylim(-1.15, 3.25)
     ax.set_ylabel("Paired Advantage (Diff-PE Gain > 0)")
     ax.set_title("Paired Differences Across Same 5 Trials")
-    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.8)
+    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.2, ncol=2, loc="upper right")
 
     plt.tight_layout()
     fig.savefig(out_path, dpi=180)
@@ -222,18 +238,32 @@ def main() -> None:
         "--seed",
         nargs="+",
         default=["all"],
-        choices=[str(s) for s in SEEDS] + ["finalize", "all"],
+        choices=[str(s) for s in SEEDS] + ["finalize", "replot", "all"],
+    )
+    parser.add_argument(
+        "--only-methods",
+        nargs="+",
+        default=None,
+        choices=METHODS,
+        help="Optional subset of methods to run on each seed (preserving existing methods from metrics/part files).",
     )
     args = parser.parse_args()
     sel = set(args.seed)
     if "all" in sel:
         sel = {str(s) for s in SEEDS} | {"finalize"}
+    run_set = set(args.only_methods) if args.only_methods else set(METHODS)
 
     out_dir = REPO_ROOT / "results" / "stage2"
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_p = REPO_ROOT / "data" / "processed" / "synth_slope_front_s2.npz"
     base_data = generate_synthetic_slope_front_benchmark(cache_p, seed=2026)
     grid = WaveguideGrid(dz=2.0, dr=25.0, z_max=340.0, r_max=4200.0, sponge_fraction=0.22)
+    ms_metrics_path = out_dir / "synth_multiseed_metrics.json"
+
+    existing_trials: Dict[str, Dict] = {}
+    if ms_metrics_path.exists():
+        with open(ms_metrics_path, "r") as f:
+            existing_trials = json.load(f).get("trials", {})
 
     def _part_path(sd: int) -> Path:
         return out_dir / f"synth_ms_part_{sd}.json"
@@ -248,6 +278,13 @@ def main() -> None:
             with open(out_dir / "synth_metrics.json", "r") as f:
                 s26 = json.load(f)
             cfg = MULTISEED_CONFIGS[2026]
+            m_res26 = dict(existing_trials.get("2026", {}).get("methods", {}))
+            if _part_path(2026).exists():
+                with open(_part_path(2026), "r") as f:
+                    m_res26.update(json.load(f).get("methods", {}))
+            for mk in METHODS:
+                if mk in s26:
+                    m_res26[mk] = _strip_heavy_fields(s26[mk])
             part_obj = {
                 "trial_meta": {
                     "seed": 2026,
@@ -258,7 +295,7 @@ def main() -> None:
                     "tla_cal_coh": float(base_data["tla_cal_coh"]),
                     "init_vals": {str(k): float(v) for k, v in zip(base_data["init_names"], cfg["init_vals"])},
                 },
-                "methods": {mk: _strip_heavy_fields(s26[mk]) for mk in METHODS},
+                "methods": m_res26,
             }
             print("-> Loaded canonical seed=2026 directly from synth_metrics.json", flush=True)
         else:
@@ -270,56 +307,103 @@ def main() -> None:
                 f"tla={trial_meta['init_vals']['tla_tilt_deg']:.1f}deg) ================",
                 flush=True,
             )
-            m_res = {
-                "prior": _strip_heavy_fields(run_prior_method(trial_data, grid)),
-                "saga_ga": _strip_heavy_fields(run_saga_method(trial_data, grid, seed=sd)),
-                "pinn": _strip_heavy_fields(run_pinn_method(trial_data, grid, seed=sd)),
-                "ad_pe": _strip_heavy_fields(run_ad_pe_method(trial_data, grid, seed=sd)),
-                "diff_pe": _strip_heavy_fields(run_diff_pe_method(trial_data, grid, seed=sd, run_uq=False)),
-            }
+            m_res = dict(existing_trials.get(str(sd), {}).get("methods", {}))
+            if _part_path(sd).exists():
+                with open(_part_path(sd), "r") as f:
+                    m_res.update(json.load(f).get("methods", {}))
+            if "prior" in run_set:
+                m_res["prior"] = _strip_heavy_fields(run_prior_method(trial_data, grid))
+            if "saga_ga" in run_set:
+                m_res["saga_ga"] = _strip_heavy_fields(run_saga_method(trial_data, grid, seed=sd))
+            if "gp_bo" in run_set:
+                m_res["gp_bo"] = _strip_heavy_fields(run_gp_bo_method(trial_data, grid, seed=sd))
+            if "turbo" in run_set:
+                m_res["turbo"] = _strip_heavy_fields(run_turbo_method(trial_data, grid, seed=sd))
+            if "pinn" in run_set:
+                m_res["pinn"] = _strip_heavy_fields(run_pinn_method(trial_data, grid, seed=sd))
+            if "ad_pe" in run_set:
+                m_res["ad_pe"] = _strip_heavy_fields(run_ad_pe_method(trial_data, grid, seed=sd))
+            if "diff_pe" in run_set:
+                m_res["diff_pe"] = _strip_heavy_fields(run_diff_pe_method(trial_data, grid, seed=sd, run_uq=False))
             part_obj = {"trial_meta": trial_meta, "methods": m_res}
 
         with open(_part_path(sd), "w") as f:
             json.dump(part_obj, f, indent=2)
         print(f"-> Saved synth_ms_part_{sd}.json", flush=True)
 
+    if "replot" in sel:
+        with open(ms_metrics_path, "r") as f:
+            summary = json.load(f)
+        generate_multiseed_figure(summary, out_dir / "synth_multiseed_comparison.png")
+        print("-> Regenerated synth_multiseed_comparison.png", flush=True)
+
     if "finalize" in sel:
         trials: Dict[str, Dict] = {}
         for sd in SEEDS:
-            with open(_part_path(sd), "r") as f:
-                trials[str(sd)] = json.load(f)
+            pp = _part_path(sd)
+            if pp.exists():
+                with open(pp, "r") as f:
+                    trials[str(sd)] = json.load(f)
+            elif str(sd) in existing_trials:
+                trials[str(sd)] = existing_trials[str(sd)]
 
+        present_methods = [mk for mk in METHODS if all(mk in trials[str(sd)]["methods"] for sd in SEEDS)]
         per_method: Dict[str, Dict[str, object]] = {}
-        for mk in METHODS:
+        budget_stats: Dict[str, Dict[str, object]] = {}
+        for mk in present_methods:
             per_method[mk] = {}
             for m_key, _ in METRIC_SPECS:
                 vals = [float(trials[str(sd)]["methods"][mk][m_key]) for sd in SEEDS]
                 per_method[mk][m_key] = _vec_stats(vals)
+            budget_stats[mk] = {
+                "n_forward_evals": _vec_stats([float(trials[str(sd)]["methods"][mk]["n_forward_evals"]) for sd in SEEDS]),
+                "elapsed_s": _vec_stats([float(trials[str(sd)]["methods"][mk]["elapsed_s"]) for sd in SEEDS]),
+                "pe_eval_time_s": _vec_stats([float(trials[str(sd)]["methods"][mk].get("pe_eval_time_s", trials[str(sd)]["methods"][mk]["elapsed_s"])) for sd in SEEDS]),
+                "surrogate_time_s": _vec_stats([float(trials[str(sd)]["methods"][mk].get("surrogate_time_s", 0.0)) for sd in SEEDS]),
+            }
 
         paired_vs_diff_pe: Dict[str, Dict[str, object]] = {}
-        for bk in BASELINES:
+        for bk in [b for b in BASELINES if b in present_methods]:
             paired_vs_diff_pe[bk] = {}
             for m_key, direction in METRIC_SPECS:
                 ours_v = [float(trials[str(sd)]["methods"]["diff_pe"][m_key]) for sd in SEEDS]
                 base_v = [float(trials[str(sd)]["methods"][bk][m_key]) for sd in SEEDS]
                 paired_vs_diff_pe[bk][m_key] = _paired_stats(ours_v, base_v, direction)
 
+        paired_bo_vs_saga: Dict[str, Dict[str, object]] = {}
+        for ma, mb in [("gp_bo", "saga_ga"), ("turbo", "saga_ga"), ("turbo", "gp_bo")]:
+            if ma in present_methods and mb in present_methods:
+                key_pair = f"{ma}_vs_{mb}"
+                paired_bo_vs_saga[key_pair] = {}
+                for m_key, direction in METRIC_SPECS:
+                    va = [float(trials[str(sd)]["methods"][ma][m_key]) for sd in SEEDS]
+                    vb = [float(trials[str(sd)]["methods"][mb][m_key]) for sd in SEEDS]
+                    ps = _paired_stats(va, vb, direction)
+                    ps[f"{ma}_mean"] = ps.pop("diff_pe_mean")
+                    ps[f"{mb}_mean"] = ps.pop("baseline_mean")
+                    paired_bo_vs_saga[key_pair][m_key] = ps
+
         summary = {
             "seeds": SEEDS,
             "n_trials": len(SEEDS),
             "trials": trials,
             "per_method": per_method,
+            "budget_stats": budget_stats,
             "paired_vs_diff_pe": paired_vs_diff_pe,
+            "paired_bo_vs_saga": paired_bo_vs_saga,
         }
-        with open(out_dir / "synth_multiseed_metrics.json", "w") as f:
+        with open(ms_metrics_path, "w") as f:
             json.dump(summary, f, indent=2)
         generate_multiseed_figure(summary, out_dir / "synth_multiseed_comparison.png")
 
         print("\n=== SUITE A 5-SEED SUMMARY (MEAN ± STD) ===")
-        for mk in METHODS:
+        for mk in present_methods:
             pm = per_method[mk]
+            bs = budget_stats[mk]
             print(
-                f"  {mk:8s} | SSP2D={pm['ssp_2d_rmse_ms']['mean']:.3f}±{pm['ssp_2d_rmse_ms']['std']:.3f} | "
+                f"  {mk:8s} | evals={bs['n_forward_evals']['mean']:5.1f} t={bs['elapsed_s']['mean']:5.1f}s "
+                f"(pe={bs['pe_eval_time_s']['mean']:5.1f}s gp={bs['surrogate_time_s']['mean']:4.1f}s) | "
+                f"SSP2D={pm['ssp_2d_rmse_ms']['mean']:.3f}±{pm['ssp_2d_rmse_ms']['std']:.3f} | "
                 f"Front={pm['ssp_front_rmse_ms']['mean']:.3f}±{pm['ssp_front_rmse_ms']['std']:.3f} | "
                 f"TL2D={pm['tl_2d_rmse_db']['mean']:.3f}±{pm['tl_2d_rmse_db']['std']:.3f} | "
                 f"Tr={pm['bartlett_train']['mean']:.3f}±{pm['bartlett_train']['std']:.3f} | "

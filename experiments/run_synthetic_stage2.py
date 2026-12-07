@@ -27,7 +27,14 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from diff_pe.baselines import UnconstrainedSSPGrid, run_ad_pe_baseline, run_pinn_inversion, run_saga_ga
+from diff_pe.baselines import (
+    UnconstrainedSSPGrid,
+    run_ad_pe_baseline,
+    run_gp_bo,
+    run_pinn_inversion,
+    run_saga_ga,
+    run_turbo,
+)
 from diff_pe.benchmarks import generate_synthetic_slope_front_benchmark
 from diff_pe.inference.bayesian_uq import SVGDSampler, compute_diagonal_laplace_std, summarize_posterior
 from diff_pe.inference.optimizer import ContinuationStage, MultiFreqContinuationOptimizer
@@ -257,16 +264,13 @@ def run_prior_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[s
     )
 
 
-def run_saga_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int = 2026) -> Dict[str, object]:
-    torch.manual_seed(seed)
-    np.random.seed(seed)
+def _build_synth_blackbox_problem(data: Dict[str, np.ndarray], grid: WaveguideGrid):
+    """Shared 12D parameterization, bounds, PE solver, training loss, and evaluator for SAGA, GP-BO, and TuRBO."""
     f_tr = data["train_freq_idx"]
     freqs_tr = data["freqs"][f_tr]
     z = grid.z_coords(torch.device("cpu"), RDTYPE)
-    r_steps = grid.r_coords(torch.device("cpu"), RDTYPE)[:-1]
     h_bathy = torch.tensor(data["h_bathy_inv"], dtype=RDTYPE)
     solver = DiffPESolver(freqs_tr, z, dr=grid.dr, n_steps=grid.n_r, c0=1500.0, n_pade=4, theta_rot=0.05, checkpoint_chunk=200, dtype=CDTYPE)
-    priors = PhysicsPriors(w_eof=0.25, w_hamilton=0.25, w_geo_prior=0.01)
 
     c_bg_z = torch.tensor(np.interp(z.numpy(), data["z_eof"], data["c_bg"]), dtype=RDTYPE)
     eofs_z = torch.tensor(np.stack([np.interp(z.numpy(), data["z_eof"], data["eof_basis"][k]) for k in range(4)], axis=0), dtype=RDTYPE)
@@ -338,26 +342,76 @@ def run_saga_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int 
                 losses.append(float(0.5 * (lb_v + lb_t) + 0.8 * 0.5 * (lw_v + lw_t) + reg))
         return np.array(losses, dtype=np.float64)
 
+    def _decode_and_eval(method_name: str, res_opt: Dict[str, object]) -> Dict[str, object]:
+        bx = res_opt["best_x"]
+        ssp = PhysicsRegularizedSSP(data["z_eof"], data["c_bg"], data["eof_basis"], data["eof_stds"], r_max=4200.0, z_max_water=210.0, range_dependent=False, use_neural_residual=False, dtype=RDTYPE)
+        geo = GeoacousticFieldINR(_geo_spec_from_data(data), r_max=4200.0, range_dependent=False, dtype=RDTYPE)
+        with torch.no_grad():
+            ssp.eof_z.copy_(torch.tensor(bx[:4], dtype=RDTYPE))
+            names = ["h_sed", "c_sed_top", "dc_sed", "rho_sed", "alpha_sed", "c_mud_top"]
+            for i_g, nm in enumerate(names):
+                idx = geo.learnable_names.index(nm)
+                lo_v, hi_v = float(geo.lo_t[idx]), float(geo.hi_t[idx])
+                mid, half = 0.5 * (lo_v + hi_v), 0.5 * (hi_v - lo_v)
+                geo.u_global[idx] = float(math.atanh(max(-0.995, min(0.995, (float(bx[4 + i_g]) - mid) / half))))
+
+        extra: Dict[str, object] = {
+            "pe_eval_time_s": float(res_opt.get("pe_eval_time_s", res_opt["elapsed_s"])),
+            "surrogate_time_s": float(res_opt.get("surrogate_time_s", 0.0)),
+            "best_train_loss": float(res_opt["best_loss"]),
+        }
+        for k_opt in ("n_init", "batch_size", "n_restarts"):
+            if k_opt in res_opt:
+                extra[k_opt] = int(res_opt[k_opt])
+
+        return _evaluate_method_metrics(
+            method_name, data, grid, ssp, geo,
+            vla_tilt_deg_val=float(bx[10]), tla_tilt_deg_val=float(bx[11]),
+            elapsed_s=float(res_opt["elapsed_s"]), n_forward_evals=int(res_opt["n_forward_evals"]),
+            extra_fields=extra,
+        )
+
+    return bounds, x_init, _eval_batch, _decode_and_eval
+
+
+def run_saga_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int = 2026, max_evals: int = 441) -> Dict[str, object]:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    bounds, x_init, _eval_batch, _decode_and_eval = _build_synth_blackbox_problem(data, grid)
     print("\n================ [Suite A] SAGA/GA + Powell Baseline ================", flush=True)
-    res_sg = run_saga_ga(_eval_batch, bounds=bounds, x_init=x_init, pop_size=24, n_gens=14, powell_maxfev=80, seed=seed, verbose=True)
-    bx = res_sg["best_x"]
+    res_sg = run_saga_ga(_eval_batch, bounds=bounds, x_init=x_init, pop_size=24, n_gens=14, powell_maxfev=80, max_evals=max_evals, seed=seed, verbose=True)
+    return _decode_and_eval("saga_ga", res_sg)
 
-    ssp = PhysicsRegularizedSSP(data["z_eof"], data["c_bg"], data["eof_basis"], data["eof_stds"], r_max=4200.0, z_max_water=210.0, range_dependent=False, use_neural_residual=False, dtype=RDTYPE)
-    geo = GeoacousticFieldINR(_geo_spec_from_data(data), r_max=4200.0, range_dependent=False, dtype=RDTYPE)
-    with torch.no_grad():
-        ssp.eof_z.copy_(torch.tensor(bx[:4], dtype=RDTYPE))
-        names = ["h_sed", "c_sed_top", "dc_sed", "rho_sed", "alpha_sed", "c_mud_top"]
-        for i_g, nm in enumerate(names):
-            idx = geo.learnable_names.index(nm)
-            lo_v, hi_v = float(geo.lo_t[idx]), float(geo.hi_t[idx])
-            mid, half = 0.5 * (lo_v + hi_v), 0.5 * (hi_v - lo_v)
-            geo.u_global[idx] = float(math.atanh(max(-0.995, min(0.995, (float(bx[4 + i_g]) - mid) / half))))
 
-    return _evaluate_method_metrics(
-        "saga_ga", data, grid, ssp, geo,
-        vla_tilt_deg_val=float(bx[10]), tla_tilt_deg_val=float(bx[11]),
-        elapsed_s=float(res_sg["elapsed_s"]), n_forward_evals=int(res_sg["n_forward_evals"]),
-    )
+def run_gp_bo_method(
+    data: Dict[str, np.ndarray],
+    grid: WaveguideGrid,
+    seed: int = 2026,
+    max_evals: int = 441,
+    n_init: int = 25,
+) -> Dict[str, object]:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    bounds, x_init, _eval_batch, _decode_and_eval = _build_synth_blackbox_problem(data, grid)
+    print("\n================ [Suite A] GP-BO + PE Baseline (JASA 2024) ================", flush=True)
+    res_bo = run_gp_bo(_eval_batch, bounds=bounds, x_init=x_init, max_evals=max_evals, n_init=n_init, seed=seed, verbose=True)
+    return _decode_and_eval("gp_bo", res_bo)
+
+
+def run_turbo_method(
+    data: Dict[str, np.ndarray],
+    grid: WaveguideGrid,
+    seed: int = 2026,
+    max_evals: int = 441,
+    n_init: int = 25,
+    batch_size: int = 4,
+) -> Dict[str, object]:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    bounds, x_init, _eval_batch, _decode_and_eval = _build_synth_blackbox_problem(data, grid)
+    print("\n================ [Suite A] TuRBO + PE Baseline (ICASSP 2026) ================", flush=True)
+    res_tb = run_turbo(_eval_batch, bounds=bounds, x_init=x_init, max_evals=max_evals, n_init=n_init, batch_size=batch_size, seed=seed, verbose=True)
+    return _decode_and_eval("turbo", res_tb)
 
 
 def run_pinn_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int = 2026) -> Dict[str, object]:
@@ -877,17 +931,22 @@ def generate_synthetic_figures(summary: Dict[str, object], data: Dict[str, np.nd
     mask_sed = z_p[None, :] > h_b[:, None]
     true_anom[mask_sed] = np.nan
 
-    # Figure 1: 2D SSP Anomaly & Uncertainty Comparison (2x3)
-    fig, axes = plt.subplots(2, 3, figsize=(15.5, 8.0), sharex=True, sharey=True)
+    # Figure 1: 2D SSP Anomaly & Uncertainty Comparison (2x4)
+    fig, axes = plt.subplots(2, 4, figsize=(19.5, 8.2), sharex=True, sharey=True)
     vmin, vmax = -5.5, 5.5
-    panels = [
-        ("Ground Truth SSP Anomaly\n(Slope + Knoll + Front + ISW)", true_anom),
-        (f"SAGA/GA\n(2D RMSE={summary['saga_ga']['ssp_2d_rmse_ms']:.2f} m/s)", np.array(summary["saga_ga"]["ssp_anom_2d"])[:, m_z]),
-        (f"Pure PINN\n(2D RMSE={summary['pinn']['ssp_2d_rmse_ms']:.2f} m/s)", np.array(summary["pinn"]["ssp_anom_2d"])[:, m_z]),
-        (f"Unregularized AD-PE\n(2D RMSE={summary['ad_pe']['ssp_2d_rmse_ms']:.2f} m/s)", np.array(summary["ad_pe"]["ssp_anom_2d"])[:, m_z]),
-        (f"Diff-PE (Ours)\n(2D RMSE={summary['diff_pe']['ssp_2d_rmse_ms']:.2f} m/s)", np.array(summary["diff_pe"]["ssp_anom_2d"])[:, m_z]),
+    field_specs = [
+        ("saga_ga", "SAGA/GA"),
+        ("gp_bo", "GP-BO+PE"),
+        ("turbo", "TuRBO+PE"),
+        ("pinn", "Pure PINN"),
+        ("ad_pe", "Unregularized AD-PE"),
+        ("diff_pe", "Diff-PE (Ours)"),
     ]
-    for ax, (title, arr) in zip(axes.flat[:5], panels):
+    panels = [("Ground Truth SSP Anomaly\n(Slope + Knoll + Front + ISW)", true_anom)]
+    for mk, mlbl in field_specs:
+        if mk in summary:
+            panels.append((f"{mlbl}\n(2D RMSE={summary[mk]['ssp_2d_rmse_ms']:.2f} m/s)", np.array(summary[mk]["ssp_anom_2d"])[:, m_z]))
+    for ax, (title, arr) in zip(axes.flat[: len(panels)], panels):
         a = arr.copy()
         a[mask_sed] = np.nan
         im = ax.pcolormesh(r_km, z_p, a.T, shading="auto", cmap="RdBu_r", vmin=vmin, vmax=vmax)
@@ -897,7 +956,7 @@ def generate_synthetic_figures(summary: Dict[str, object], data: Dict[str, np.nd
         ax.set_title(title, fontsize=10.5)
         fig.colorbar(im, ax=ax, label="dc (m/s)", fraction=0.046, pad=0.03)
 
-    ax = axes.flat[5]
+    ax = axes.flat[len(panels)]
     std_2d = np.array(summary["diff_pe"]["uq"]["ssp_2d_std"])[:, m_z].copy()
     std_2d[mask_sed] = np.nan
     im_s = ax.pcolormesh(r_km, z_p, std_2d.T, shading="auto", cmap="viridis", vmin=0.0, vmax=max(2.0, float(np.nanmax(std_2d))))
@@ -907,35 +966,48 @@ def generate_synthetic_figures(summary: Dict[str, object], data: Dict[str, np.nd
     ax.set_title(f"Diff-PE 2D Posterior Std\n(95% HPD Cov={summary['diff_pe']['uq']['ssp_2d_95_coverage']*100:.0f}%)", fontsize=10.5)
     fig.colorbar(im_s, ax=ax, label="Std (m/s)", fraction=0.046, pad=0.03)
 
+    for ax_unused in axes.flat[len(panels) + 1 :]:
+        ax_unused.axis("off")
     for r_i in range(2):
         axes[r_i, 0].set_ylabel("Depth (m)")
-    for c_i in range(3):
+    for c_i in range(4):
         axes[1, c_i].set_xlabel("Range (km)")
     plt.tight_layout()
     fig.savefig(out_dir / "synth_2d_fields_comparison.png", dpi=180)
     plt.close(fig)
 
-    # Figure 2: Quantitative Comparison across 5 Methods (1x3)
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.9))
-    methods = ["prior", "saga_ga", "pinn", "ad_pe", "diff_pe"]
-    m_labels = ["Prior", "SAGA/GA", "Pure PINN", "AD-PE", "Diff-PE\n(Ours)"]
-    colors = ["#b0b0b0", "#ff7f0e", "#9467bd", "#d62728", "#1f77b4"]
+    # Figure 2: Quantitative Comparison across All Methods (1x3)
+    fig, axes = plt.subplots(1, 3, figsize=(17.8, 5.4))
+    all_specs = [
+        ("prior", "Prior", "#b0b0b0"),
+        ("saga_ga", "SAGA/GA", "#ff7f0e"),
+        ("gp_bo", "GP-BO+PE", "#17becf"),
+        ("turbo", "TuRBO+PE", "#2ca02c"),
+        ("pinn", "Pure PINN", "#9467bd"),
+        ("ad_pe", "AD-PE", "#d62728"),
+        ("diff_pe", "Diff-PE\n(Ours)", "#1f77b4"),
+    ]
+    present = [(k, lbl, col) for k, lbl, col in all_specs if k in summary]
+    methods = [k for k, _, _ in present]
+    m_labels = [lbl for _, lbl, _ in present]
+    colors = [col for _, _, col in present]
 
     # Panel A: 2D SSP RMSE & Front RMSE & 2D TL RMSE
     ax = axes[0]
     x = np.arange(len(methods))
-    w = 0.26
+    w = 0.25
     ssp_vals = [summary[m]["ssp_2d_rmse_ms"] for m in methods]
     front_vals = [summary[m]["ssp_front_rmse_ms"] for m in methods]
     tl_vals = [summary[m]["tl_2d_rmse_db"] for m in methods]
     ax.bar(x - w, ssp_vals, width=w, color="#1f77b4", label="2D SSP RMSE (m/s)")
     ax.bar(x, front_vals, width=w, color="#2ca02c", label="ISW/Front RMSE (m/s)")
     ax.bar(x + w, tl_vals, width=w, color="#ff7f0e", label="2D TL RMSE (dB)")
-    ax.set_xticks(x); ax.set_xticklabels(m_labels, fontsize=8.5)
+    ax.set_xticks(x); ax.set_xticklabels(m_labels, fontsize=8.0)
+    ax.set_ylim(0.0, 8.2)
     ax.set_ylabel("Error (m/s or dB)")
     ax.set_title("2D Environmental & TL Field Accuracy")
     ax.grid(True, axis="y", alpha=0.3)
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=7.8, loc="upper right")
 
     # Panel B: Geoacoustic & TLA Tilt Recovery normalized to truth
     ax = axes[1]
@@ -943,12 +1015,12 @@ def generate_synthetic_figures(summary: Dict[str, object], data: Dict[str, np.nd
     p_keys = ["h_sed", "c_sed_top", "rho_sed", "alpha_sed", "c_mud_top", "tla_tilt_deg"]
     p_lbls = ["h1", "c1_top", "rho1", "alpha1", "c2_top", "TLA tilt"]
     yp = np.arange(len(p_keys))
-    for m_key, lbl, col, off in [
-        ("saga_ga", "SAGA/GA", "#ff7f0e", -0.25),
-        ("pinn", "Pure PINN", "#9467bd", -0.08),
-        ("ad_pe", "AD-PE", "#d62728", 0.08),
-        ("diff_pe", "Diff-PE (95% HPD)", "#1f77b4", 0.25),
-    ]:
+    inv_specs = [
+        (k, "Diff-PE (95% HPD)" if k == "diff_pe" else lbl.replace("\n", " "), col)
+        for k, lbl, col in present if k != "prior"
+    ]
+    offs = np.linspace(-0.30, 0.30, len(inv_specs))
+    for (m_key, lbl, col), off in zip(inv_specs, offs):
         ms, elo, ehi = [], [], []
         for k in p_keys:
             tr = truth_map[k]
@@ -960,28 +1032,29 @@ def generate_synthetic_figures(summary: Dict[str, object], data: Dict[str, np.nd
             else:
                 val = summary[m_key]["tla_tilt_deg"] if k == "tla_tilt_deg" else summary[m_key]["geo_map"][k]
                 ms.append(val / tr); elo.append(0.0); ehi.append(0.0)
-        ax.errorbar(ms, yp + off, xerr=[elo, ehi], fmt="o", color=col, capsize=2.5, ms=4.5, label=lbl)
+        ax.errorbar(ms, yp + off, xerr=[elo, ehi], fmt="o", color=col, capsize=2.5, ms=4.2, label=lbl)
     ax.axvline(1.0, color="k", ls="--", lw=1.2, label="Truth = 1.0")
     ax.set_yticks(yp); ax.set_yticklabels(p_lbls)
     ax.set_xlabel("Estimate / Ground Truth")
     ax.set_title("Geoacoustic & Tilt Recovery")
     ax.grid(True, axis="x", alpha=0.3)
-    ax.legend(fontsize=7.5)
+    ax.legend(fontsize=7.2, loc="upper right")
 
     # Panel C: Bartlett Generalization (Train / Blind LFO / Blind LRO)
     ax = axes[2]
     cats = ["Train\n(6 freqs)", "Blind LFO\n(160/310 Hz)", "Blind LRO\n(Unseen 3.95 km)"]
     xc = np.arange(len(cats))
-    wm = 0.16
-    for idx_m, (m_key, lbl, col) in enumerate(zip(methods, m_labels, colors)):
+    n_m = len(methods)
+    wm = 0.80 / max(1, n_m)
+    for idx_m, (m_key, lbl, col) in enumerate(present):
         vals = [summary[m_key]["bartlett_train"], summary[m_key]["bartlett_lfo"], summary[m_key]["bartlett_lro"]]
-        ax.bar(xc + (idx_m - 2) * wm, vals, width=wm, color=col, edgecolor="k", lw=0.4, label=lbl.replace("\n", " "))
+        ax.bar(xc + (idx_m - 0.5 * (n_m - 1)) * wm, vals, width=wm, color=col, edgecolor="k", lw=0.4, label=lbl.replace("\n", " "))
     ax.set_xticks(xc); ax.set_xticklabels(cats, fontsize=8.5)
-    ax.set_ylim(0.0, 1.05)
+    ax.set_ylim(0.0, 1.16)
     ax.set_ylabel("Mean Normalized Bartlett Power")
     ax.set_title("In-Sample & Blind Generalization")
     ax.grid(True, axis="y", alpha=0.3)
-    ax.legend(fontsize=7.2, loc="upper right")
+    ax.legend(fontsize=7.0, ncol=2, loc="upper right")
 
     plt.tight_layout()
     fig.savefig(out_dir / "synth_benchmark_metrics.png", dpi=180)
@@ -994,12 +1067,12 @@ def main() -> None:
         "--method",
         nargs="+",
         default=["all"],
-        choices=["prior", "saga_ga", "pinn", "ad_pe", "diff_pe", "finalize", "all"],
+        choices=["prior", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe", "diff_pe", "finalize", "replot", "all"],
     )
     args = parser.parse_args()
     sel = set(args.method)
     if "all" in sel:
-        sel = {"prior", "saga_ga", "pinn", "ad_pe", "diff_pe", "finalize"}
+        sel = {"prior", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe", "diff_pe", "finalize"}
 
     cache_p = REPO_ROOT / "data" / "processed" / "synth_slope_front_s2.npz"
     data = generate_synthetic_slope_front_benchmark(cache_p, seed=2026)
@@ -1007,6 +1080,8 @@ def main() -> None:
 
     out_dir = REPO_ROOT / "results" / "stage2"
     out_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = out_dir / "synth_metrics.json"
+    all_methods = ["prior", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe", "diff_pe"]
 
     def _part_path(k: str) -> Path:
         return out_dir / f"synth_part_{k}.json"
@@ -1015,16 +1090,18 @@ def main() -> None:
         with open(_part_path(k), "w") as f:
             json.dump(obj, f, indent=2)
 
-    def _load_part(k: str) -> Dict:
-        with open(_part_path(k), "r") as f:
-            return json.load(f)
-
     if "prior" in sel:
         _save_part("prior", run_prior_method(data, grid))
         print("-> Saved synth_part_prior.json", flush=True)
     if "saga_ga" in sel:
         _save_part("saga_ga", run_saga_method(data, grid))
         print("-> Saved synth_part_saga_ga.json", flush=True)
+    if "gp_bo" in sel:
+        _save_part("gp_bo", run_gp_bo_method(data, grid))
+        print("-> Saved synth_part_gp_bo.json", flush=True)
+    if "turbo" in sel:
+        _save_part("turbo", run_turbo_method(data, grid))
+        print("-> Saved synth_part_turbo.json", flush=True)
     if "pinn" in sel:
         _save_part("pinn", run_pinn_method(data, grid))
         print("-> Saved synth_part_pinn.json", flush=True)
@@ -1035,16 +1112,35 @@ def main() -> None:
         _save_part("diff_pe", run_diff_pe_method(data, grid))
         print("-> Saved synth_part_diff_pe.json", flush=True)
 
+    if "replot" in sel:
+        with open(metrics_path, "r") as f:
+            summary = json.load(f)
+        generate_synthetic_figures(summary, data, out_dir)
+        print("-> Regenerated Suite A figures from synth_metrics.json", flush=True)
+
     if "finalize" in sel:
-        summary = {k: _load_part(k) for k in ["prior", "saga_ga", "pinn", "ad_pe", "diff_pe"]}
-        with open(out_dir / "synth_metrics.json", "w") as f:
+        existing: Dict[str, Dict] = {}
+        if metrics_path.exists():
+            with open(metrics_path, "r") as f:
+                existing = json.load(f)
+        summary: Dict[str, object] = {}
+        for k in all_methods:
+            pp = _part_path(k)
+            if pp.exists():
+                with open(pp, "r") as f:
+                    summary[k] = json.load(f)
+            elif k in existing:
+                summary[k] = existing[k]
+        with open(metrics_path, "w") as f:
             json.dump(summary, f, indent=2)
         generate_synthetic_figures(summary, data, out_dir)
         print("\n=== SUITE A: 2D SYNTHETIC BENCHMARK SUMMARY ===")
-        for mk in ["prior", "saga_ga", "pinn", "ad_pe", "diff_pe"]:
+        for mk in [m for m in all_methods if m in summary]:
             m = summary[mk]
+            pe_t = m.get("pe_eval_time_s", m["elapsed_s"])
+            gp_t = m.get("surrogate_time_s", 0.0)
             print(
-                f"  {mk:8s} | time={m['elapsed_s']:5.1f}s evals={m['n_forward_evals']:4d} | "
+                f"  {mk:8s} | time={m['elapsed_s']:5.1f}s (pe={pe_t:5.1f}s, gp={gp_t:4.1f}s) evals={m['n_forward_evals']:4d} | "
                 f"SSP2D={m['ssp_2d_rmse_ms']:.3f} Front={m['ssp_front_rmse_ms']:.3f} TL2D={m['tl_2d_rmse_db']:.3f}dB | "
                 f"Train/LFO/LRO=({m['bartlett_train']:.3f}/{m['bartlett_lfo']:.3f}/{m['bartlett_lro']:.3f}) | "
                 f"h1={m['geo_map']['h_sed']:.2f} c1={m['geo_map']['c_sed_top']:.1f} TLA={m['tla_tilt_deg']:.2f}deg VLA={m['vla_tilt_deg']:.2f}deg | "

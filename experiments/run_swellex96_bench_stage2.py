@@ -30,7 +30,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from data_pipelines.swellex96 import SWELLEX_GEO_TRUTH
-from diff_pe.baselines import UnconstrainedSSPGrid, run_ad_pe_baseline, run_pinn_inversion, run_saga_ga
+from diff_pe.baselines import (
+    UnconstrainedSSPGrid,
+    run_ad_pe_baseline,
+    run_gp_bo,
+    run_pinn_inversion,
+    run_saga_ga,
+    run_turbo,
+)
 from diff_pe.losses.hybrid_loss import bartlett_csdm_loss, wasserstein_1d_loss
 from diff_pe.models.priors import PhysicsPriors, hamilton_density_from_vp
 from diff_pe.solver.medium import WaveguideGrid, build_soft_layered_medium
@@ -196,12 +203,10 @@ def run_swellex_diff_pe(data: Dict[str, np.ndarray]) -> Dict[str, object]:
     return vt
 
 
-def run_swellex_saga(data: Dict[str, np.ndarray], seed: int = 2026) -> Dict[str, object]:
-    """SAGA/GA + Powell over global SWellEx-96 parameters on coarse PE grid, then exact fine evaluation."""
-    torch.manual_seed(seed)
-    np.random.seed(seed)
+def _build_swellex_blackbox_problem(data: Dict[str, np.ndarray]):
+    """Construct unified 14D SWellEx-96 search bounds, init, PE evaluator, and fine-grid decoder."""
     all_freqs = data["freqs"]
-    f_coarse = [0, 1, 2, 3, 4]  # 49..112 Hz for tractable GA batch evals (still captures dispersion)
+    f_coarse = [0, 1, 2, 3, 4]  # 49..112 Hz for tractable candidate batch evals
     grid_c = WaveguideGrid(dz=2.0, dr=30.0, z_max=340.0, r_max=4500.0, sponge_fraction=0.22)
     z_c = grid_c.z_coords(torch.device("cpu"), RDTYPE)
     r_c = grid_c.r_coords(torch.device("cpu"), RDTYPE)[:-1]
@@ -220,7 +225,6 @@ def run_swellex_saga(data: Dict[str, np.ndarray], seed: int = 2026) -> Dict[str,
     tla_en = torch.tensor(data["tla_en"], dtype=RDTYPE)
     s_bathy = np.linspace(0.0, 1.0, 101)
 
-    # Pre-cache CSDMs and lambda1 for f_coarse x TRAIN_SNAP_IDX
     R_vla = [torch.tensor(data["vla_csdms"][f_coarse, si], dtype=CDTYPE) for si in TRAIN_SNAP_IDX]
     R_tla = [torch.tensor(data["tla_csdms"][f_coarse, si], dtype=CDTYPE) for si in TRAIN_SNAP_IDX]
     l_vla = [torch.tensor(data["vla_eig_max"][f_coarse, si], dtype=RDTYPE) for si in TRAIN_SNAP_IDX]
@@ -238,14 +242,11 @@ def run_swellex_saga(data: Dict[str, np.ndarray], seed: int = 2026) -> Dict[str,
         0.0, 0.0, 36.0, 40.0,
     ], dtype=np.float64)
 
-    sys_eval = SWellExJointSystem(data, r_max_grid=4500.0, arrays=("vla", "tla"), dtype=RDTYPE)
-
     def _eval_batch(X: np.ndarray) -> np.ndarray:
         b = X.shape[0]
         losses = []
         r_np = r_c.numpy()
         with torch.no_grad():
-            # Evaluate each individual's 6 tracks cleanly; chunk individuals into groups of 4 (batch=24) for speed
             for start in range(0, b, 4):
                 sub = X[start : start + 4]
                 sb = sub.shape[0]
@@ -257,7 +258,7 @@ def run_swellex_saga(data: Dict[str, np.ndarray], seed: int = 2026) -> Dict[str,
                     ltow = float(x[13])
                     src_en = ship_en - ltow * v_ship_en
                     ez = torch.tensor(x[:4], dtype=RDTYPE)
-                    cw = c_bg_z + torch.matmul(ez * eof_stds_t, eofs_z)  # (N_z,)
+                    cw = c_bg_z + torch.matmul(ez * eof_stds_t, eofs_z)
                     for si_loc, si_glob in enumerate(TRAIN_SNAP_IDX):
                         for ak in ("vla", "tla"):
                             arr_en = vla_en if ak == "vla" else tla_en
@@ -315,25 +316,63 @@ def run_swellex_saga(data: Dict[str, np.ndarray], seed: int = 2026) -> Dict[str,
                     losses.append(float(np.mean(per_ind_losses[bi]) + reg))
         return np.array(losses, dtype=np.float64)
 
-    print(f"\n================ [Suite B] SWellEx-96 SAGA/GA + Powell (seed={seed}) ================", flush=True)
-    res_sg = run_saga_ga(_eval_batch, bounds=bounds, x_init=x_init, pop_size=16, n_gens=10, powell_maxfev=35, seed=seed, verbose=True)
-    bx = res_sg["best_x"]
+    def _decode_and_eval(name: str, res_opt: Dict[str, object]) -> Dict[str, object]:
+        bx = res_opt["best_x"]
+        sys_eval = SWellExJointSystem(data, r_max_grid=4500.0, arrays=("vla", "tla"), dtype=RDTYPE)
+        with torch.no_grad():
+            sys_eval.ssp.eof_z.copy_(torch.tensor(bx[:4], dtype=RDTYPE))
+            sys_eval.ssp.range_dependent = False
+            sys_eval.geo.set_range_dependent(False)
+            for ig, nm in enumerate(["h_sed", "c_sed_top", "dc_sed", "rho_sed", "alpha_sed", "c_mud_top"]):
+                idx = sys_eval.geo.learnable_names.index(nm)
+                lo_v, hi_v = float(sys_eval.geo.lo_t[idx]), float(sys_eval.geo.hi_t[idx])
+                mid, half = 0.5 * (lo_v + hi_v), 0.5 * (hi_v - lo_v)
+                sys_eval.geo.u_global[idx] = float(math.atanh(max(-0.995, min(0.995, (float(bx[4 + ig]) - mid) / half))))
+            sys_eval.mismatch.vla_tilt_en.copy_(torch.tensor([float(bx[10]), float(bx[11])], dtype=RDTYPE))
+            tla_mid, tla_half = 47.5, 22.5
+            sys_eval.mismatch.tla_tilt_u.data.fill_(math.atanh(max(-0.99, min(0.99, (float(bx[12]) - tla_mid) / tla_half))))
+            sys_eval.l_tow_u.data.fill_(math.atanh(max(-0.99, min(0.99, (float(bx[13]) - 90.0) / 130.0))))
+        out = _evaluate_swellex_system(name, sys_eval, data, float(res_opt["elapsed_s"]), int(res_opt["n_forward_evals"]))
+        out["pe_eval_time_s"] = float(res_opt.get("pe_eval_time_s", res_opt["elapsed_s"]))
+        out["surrogate_time_s"] = float(res_opt.get("surrogate_time_s", 0.0))
+        out["best_train_loss"] = float(res_opt["best_loss"])
+        if "n_restarts" in res_opt:
+            out["n_restarts"] = int(res_opt["n_restarts"])
+        if "n_init" in res_opt:
+            out["n_init"] = int(res_opt["n_init"])
+        return out
 
-    with torch.no_grad():
-        sys_eval.ssp.eof_z.copy_(torch.tensor(bx[:4], dtype=RDTYPE))
-        sys_eval.ssp.range_dependent = False
-        sys_eval.geo.set_range_dependent(False)
-        for ig, nm in enumerate(["h_sed", "c_sed_top", "dc_sed", "rho_sed", "alpha_sed", "c_mud_top"]):
-            idx = sys_eval.geo.learnable_names.index(nm)
-            lo_v, hi_v = float(sys_eval.geo.lo_t[idx]), float(sys_eval.geo.hi_t[idx])
-            mid, half = 0.5 * (lo_v + hi_v), 0.5 * (hi_v - lo_v)
-            sys_eval.geo.u_global[idx] = float(math.atanh(max(-0.995, min(0.995, (float(bx[4 + ig]) - mid) / half))))
-        sys_eval.mismatch.vla_tilt_en.copy_(torch.tensor([float(bx[10]), float(bx[11])], dtype=RDTYPE))
-        tla_mid, tla_half = 47.5, 22.5
-        sys_eval.mismatch.tla_tilt_u.data.fill_(math.atanh(max(-0.99, min(0.99, (float(bx[12]) - tla_mid) / tla_half))))
-        sys_eval.l_tow_u.data.fill_(math.atanh(max(-0.99, min(0.99, (float(bx[13]) - 90.0) / 130.0))))
+    return bounds, x_init, _eval_batch, _decode_and_eval
 
-    return _evaluate_swellex_system("saga_ga", sys_eval, data, res_sg["elapsed_s"], res_sg["n_forward_evals"])
+
+def run_swellex_saga(data: Dict[str, np.ndarray], seed: int = 2026, max_evals: int = 212) -> Dict[str, object]:
+    """SAGA/GA + Powell over global SWellEx-96 parameters on coarse PE grid, then exact fine evaluation."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    bounds, x_init, _eval_batch, _decode_and_eval = _build_swellex_blackbox_problem(data)
+    print(f"\n================ [Suite B] SWellEx-96 SAGA/GA + Powell (seed={seed}, max_evals={max_evals}) ================", flush=True)
+    res_sg = run_saga_ga(_eval_batch, bounds=bounds, x_init=x_init, pop_size=16, n_gens=10, powell_maxfev=35, max_evals=max_evals, seed=seed, verbose=True)
+    return _decode_and_eval("saga_ga", res_sg)
+
+
+def run_swellex_gp_bo(data: Dict[str, np.ndarray], seed: int = 2026, max_evals: int = 212) -> Dict[str, object]:
+    """GP-BO + PE (Jenkins et al., JASA 2024: Global ARD-GP + LogEI) over unified 14D SWellEx-96 problem."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    bounds, x_init, _eval_batch, _decode_and_eval = _build_swellex_blackbox_problem(data)
+    print(f"\n================ [Suite B] SWellEx-96 GP-BO + PE (seed={seed}, max_evals={max_evals}) ================", flush=True)
+    res_gp = run_gp_bo(_eval_batch, bounds=bounds, x_init=x_init, max_evals=max_evals, n_init=28, seed=seed, verbose=True)
+    return _decode_and_eval("gp_bo", res_gp)
+
+
+def run_swellex_turbo(data: Dict[str, np.ndarray], seed: int = 2026, max_evals: int = 212) -> Dict[str, object]:
+    """TuRBO + PE (Jenkins et al., ICASSP 2026: Local ARD-GP Trust Region + batch TS q=4) on SWellEx-96."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    bounds, x_init, _eval_batch, _decode_and_eval = _build_swellex_blackbox_problem(data)
+    print(f"\n================ [Suite B] SWellEx-96 TuRBO + PE (seed={seed}, max_evals={max_evals}) ================", flush=True)
+    res_tb = run_turbo(_eval_batch, bounds=bounds, x_init=x_init, max_evals=max_evals, n_init=28, batch_size=4, seed=seed, verbose=True)
+    return _decode_and_eval("turbo", res_tb)
 
 
 def run_swellex_pinn(data: Dict[str, np.ndarray], seed: int = 2026) -> Dict[str, object]:
@@ -429,28 +468,31 @@ def run_swellex_ad_pe(data: Dict[str, np.ndarray], seed: int = 2026) -> Dict[str
 
 def generate_swellex_bench_figure(summary: Dict[str, object], data: Dict[str, np.ndarray], out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 5.2))
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.4))
 
     # Panel A: SWellEx-96 Water-Column SSP vs Held-out Station 5 i9605.prn
     ax = axes[0]
     z_e = np.array(summary["diff_pe"]["z_eval"])
-    ax.plot(summary["prior"]["c_inv"], z_e, "--", color="gray", lw=1.6, label=f"Prior (RMSE={summary['prior']['ssp_rmse_ms']:.2f})")
+    ax.plot(summary["prior"]["c_inv"], z_e, "--", color="gray", lw=1.6, label=f"Prior ({summary['prior']['ssp_rmse_ms']:.2f})")
     ax.plot(summary["prior"]["c_truth"], z_e, "k-", lw=2.3, label="Held-out Truth (i9605)")
     for mk, lbl, col in [
         ("saga_ga", "SAGA/GA", "#ff7f0e"),
+        ("gp_bo", "GP-BO+PE", "#17becf"),
+        ("turbo", "TuRBO+PE", "#2ca02c"),
         ("pinn", "Pure PINN", "#9467bd"),
         ("ad_pe", "AD-PE", "#d62728"),
         ("diff_pe", "Diff-PE (Ours)", "#1f77b4"),
     ]:
-        ax.plot(summary[mk]["c_inv"], z_e, "-", color=col, lw=1.9, label=f"{lbl} ({summary[mk]['ssp_rmse_ms']:.2f})")
+        if mk in summary:
+            ax.plot(summary[mk]["c_inv"], z_e, "-", color=col, lw=1.85, label=f"{lbl} ({summary[mk]['ssp_rmse_ms']:.2f})")
     ax.fill_betweenx(
         z_e, summary["diff_pe"]["uq"]["ssp_ci_low"], summary["diff_pe"]["uq"]["ssp_ci_high"],
-        color="#1f77b4", alpha=0.18, label=f"Diff-PE 95% HPD ({summary['diff_pe']['uq']['ssp_95_coverage']*100:.0f}%)"
+        color="#1f77b4", alpha=0.18, label=f"Diff-PE 95% CI ({summary['diff_pe']['uq']['ssp_95_coverage']*100:.0f}%)"
     )
     ax.invert_yaxis()
     ax.set_xlabel("Sound Speed (m/s)"); ax.set_ylabel("Depth (m)")
     ax.set_title("SWellEx-96 Water-Column SSP Recovery")
-    ax.grid(True, alpha=0.3); ax.legend(fontsize=7.3, loc="lower right")
+    ax.grid(True, alpha=0.3); ax.legend(fontsize=6.8, loc="lower right")
 
     # Panel B: Geoacoustic & TLA Tilt Normalized to Official Truth
     ax = axes[1]
@@ -458,12 +500,20 @@ def generate_swellex_bench_figure(summary: Dict[str, object], data: Dict[str, np
     truths = [SWELLEX_GEO_TRUTH["h_sed"], SWELLEX_GEO_TRUTH["c_sed_top"], SWELLEX_GEO_TRUTH["rho_sed"], SWELLEX_GEO_TRUTH["alpha_sed"], SWELLEX_GEO_TRUTH["c_mud_top"], 43.5]
     p_lbls = ["h1\n(m)", "c1_top\n(m/s)", "rho1\n(g/cc)", "alpha1\n(dB/kmHz)", "c2_top\n(m/s)", "TLA tilt\n(deg)"]
     yp = np.arange(len(p_keys))
-    for mk, lbl, col, off in [
-        ("saga_ga", "SAGA/GA", "#ff7f0e", -0.25),
-        ("pinn", "Pure PINN", "#9467bd", -0.08),
-        ("ad_pe", "AD-PE", "#d62728", 0.08),
-        ("diff_pe", "Diff-PE (95% HPD)", "#1f77b4", 0.25),
-    ]:
+    specs_b = [
+        (mk, lbl, col)
+        for mk, lbl, col in [
+            ("saga_ga", "SAGA/GA", "#ff7f0e"),
+            ("gp_bo", "GP-BO+PE", "#17becf"),
+            ("turbo", "TuRBO+PE", "#2ca02c"),
+            ("pinn", "Pure PINN", "#9467bd"),
+            ("ad_pe", "AD-PE", "#d62728"),
+            ("diff_pe", "Diff-PE (95% CI)", "#1f77b4"),
+        ]
+        if mk in summary
+    ]
+    offs = np.linspace(-0.32, 0.32, len(specs_b))
+    for off, (mk, lbl, col) in zip(offs, specs_b):
         ms, elo, ehi = [], [], []
         for k, tr in zip(p_keys, truths):
             if mk == "diff_pe" and k in summary["diff_pe"]["uq"]["posterior"]:
@@ -474,25 +524,33 @@ def generate_swellex_bench_figure(summary: Dict[str, object], data: Dict[str, np
             else:
                 val = summary[mk]["tla_tilt_deg"] if k == "tla_tilt_deg" else summary[mk]["geo_map"][k]
                 ms.append(val / tr); elo.append(0.0); ehi.append(0.0)
-        ax.errorbar(ms, yp + off, xerr=[elo, ehi], fmt="o", color=col, capsize=2.5, ms=4.5, label=lbl)
+        ax.errorbar(ms, yp + off, xerr=[elo, ehi], fmt="o", color=col, capsize=2.2, ms=4.0, label=lbl)
     ax.axvline(1.0, color="k", ls="--", lw=1.2, label="Official Truth = 1.0")
     ax.set_yticks(yp); ax.set_yticklabels(p_lbls)
     ax.set_xlabel("Estimate / Official Truth")
     ax.set_title("Geoacoustic & TLA Tilt Recovery")
-    ax.grid(True, axis="x", alpha=0.3); ax.legend(fontsize=7.3)
+    ax.grid(True, axis="x", alpha=0.3); ax.legend(fontsize=6.6, loc="upper right")
 
-    # Panel C: Bartlett Generalization Across All 5 Methods
+    # Panel C: Bartlett Generalization Across All Methods
     ax = axes[2]
     cats = ["Train\n(VLA+TLA)", "Leave-Freq-Out\n(148-388 Hz)", "Leave-Range-Out\n(Blind Snaps)", "Cross-Array\n(Blind HLA)"]
     xc = np.arange(len(cats))
-    wm = 0.16
-    for idx_m, (mk, lbl, col) in enumerate([
-        ("prior", "Prior", "#b0b0b0"),
-        ("saga_ga", "SAGA/GA", "#ff7f0e"),
-        ("pinn", "Pure PINN", "#9467bd"),
-        ("ad_pe", "AD-PE", "#d62728"),
-        ("diff_pe", "Diff-PE (Ours)", "#1f77b4"),
-    ]):
+    methods_c = [
+        (mk, lbl, col)
+        for mk, lbl, col in [
+            ("prior", "Prior", "#b0b0b0"),
+            ("saga_ga", "SAGA/GA", "#ff7f0e"),
+            ("gp_bo", "GP-BO+PE", "#17becf"),
+            ("turbo", "TuRBO+PE", "#2ca02c"),
+            ("pinn", "Pure PINN", "#9467bd"),
+            ("ad_pe", "AD-PE", "#d62728"),
+            ("diff_pe", "Diff-PE (Ours)", "#1f77b4"),
+        ]
+        if mk in summary
+    ]
+    wm = 0.84 / max(1, len(methods_c))
+    mid_i = 0.5 * (len(methods_c) - 1)
+    for idx_m, (mk, lbl, col) in enumerate(methods_c):
         m = summary[mk]
         vals = [
             m["bartlett_train"]["overall"],
@@ -500,12 +558,12 @@ def generate_swellex_bench_figure(summary: Dict[str, object], data: Dict[str, np
             m["bartlett_leave_range_out"]["overall"],
             m["bartlett_cross_array_hla"]["overall"],
         ]
-        ax.bar(xc + (idx_m - 2) * wm, vals, width=wm, color=col, edgecolor="k", lw=0.4, label=lbl)
+        ax.bar(xc + (idx_m - mid_i) * wm, vals, width=wm, color=col, edgecolor="k", lw=0.35, label=lbl)
     ax.set_xticks(xc); ax.set_xticklabels(cats, fontsize=8.5)
-    ax.set_ylim(0.0, 0.90)
+    ax.set_ylim(0.0, 0.92)
     ax.set_ylabel("Mean Normalized Bartlett Power")
     ax.set_title("Real SWellEx-96 Cross-Paradigm Generalization")
-    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.5)
+    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=6.8, ncol=2, loc="upper right")
 
     plt.tight_layout()
     fig.savefig(out_dir / "swellex96_baselines_comparison.png", dpi=180)
@@ -541,7 +599,13 @@ def _summarize_multiseed_swellex(runs: List[Dict[str, object]], seeds: List[int]
         "hla_lro_overall": lambda r: float(r["bartlett_cross_array_hla_lro"]["overall"]),
         "hla_lro_hlan": lambda r: float(r["bartlett_cross_array_hla_lro"]["hlan"]),
         "hla_lro_hlas": lambda r: float(r["bartlett_cross_array_hla_lro"]["hlas"]),
+        "n_forward_evals": lambda r: float(r["n_forward_evals"]),
+        "elapsed_s": lambda r: float(r["elapsed_s"]),
+        "pe_eval_time_s": lambda r: float(r.get("pe_eval_time_s", r["elapsed_s"])),
+        "surrogate_time_s": lambda r: float(r.get("surrogate_time_s", 0.0)),
     }
+    if all("best_train_loss" in r for r in runs):
+        extractors["best_train_loss"] = lambda r: float(r["best_train_loss"])
     stats_out: Dict[str, object] = {"seeds": [int(s) for s in seeds], "metrics": {}}
     for k, fn in extractors.items():
         vals = np.array([fn(r) for r in runs], dtype=np.float64)
@@ -622,7 +686,7 @@ def _paired_array_stats(diff_entry: Dict[str, object], base_entry: Dict[str, obj
 
 def _compute_hla_snap_breakdown(summary: Dict[str, object], data: Dict[str, np.ndarray]) -> Dict[str, object]:
     """Extract snap-by-snap HLA-N vs HLA-S Bartlett behavior across models and Official Truth."""
-    models = ["prior", "saga_ga", "pinn", "ad_pe", "diff_pe", "official_truth_ltow40", "official_truth_ltow89"]
+    models = ["prior", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe", "diff_pe", "official_truth_ltow40", "official_truth_ltow89"]
     per_m: Dict[str, Dict[str, List[float]]] = {}
     for mk in models:
         if mk not in summary:
@@ -648,26 +712,38 @@ def _compute_hla_snap_breakdown(summary: Dict[str, object], data: Dict[str, np.n
 def generate_swellex_paired_figure(summary: Dict[str, object], data: Dict[str, np.ndarray], out_dir: Path) -> None:
     """Visualize Suite B per-array paired (snap, freq) differences, HLA-N vs HLA-S diagnosis, and multi-seed spread."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(2, 2, figsize=(14.5, 10.2))
+    fig, axes = plt.subplots(2, 2, figsize=(15.4, 10.6))
     paired = summary["paired_per_array_vs_diff_pe"]
-    baselines = [("prior", "vs Prior", "#8c8c8c"), ("saga_ga", "vs SAGA/GA", "#ff7f0e"), ("pinn", "vs Pure PINN", "#9467bd"), ("ad_pe", "vs AD-PE", "#d62728")]
+    baselines = [
+        (mk, lbl, col)
+        for mk, lbl, col in [
+            ("prior", "vs Prior", "#8c8c8c"),
+            ("saga_ga", "vs SAGA/GA", "#ff7f0e"),
+            ("gp_bo", "vs GP-BO+PE", "#17becf"),
+            ("turbo", "vs TuRBO+PE", "#2ca02c"),
+            ("pinn", "vs Pure PINN", "#9467bd"),
+            ("ad_pe", "vs AD-PE", "#d62728"),
+        ]
+        if mk in paired
+    ]
 
     # Panel A: VLA & TLA Per-Array Paired Differences (Diff-PE - Baseline) on Train / LFO / LRO
     ax = axes[0, 0]
     cats_a = ["train_vla", "train_tla", "lfo_vla", "lfo_tla", "lro_vla", "lro_tla"]
     lbls_a = ["Train\nVLA", "Train\nTLA", "LFO\nVLA", "LFO\nTLA", "LRO\nVLA", "LRO\nTLA"]
     xa = np.arange(len(cats_a))
-    w = 0.19
+    w = 0.84 / max(1, len(baselines))
+    mid_b = 0.5 * (len(baselines) - 1)
     for bi, (mk, lbl, col) in enumerate(baselines):
         means = [paired[mk][c]["mean_diff"] for c in cats_a]
         errs = [1.96 * paired[mk][c]["sem_diff"] for c in cats_a]
-        ax.bar(xa + (bi - 1.5) * w, means, width=w, yerr=errs, capsize=2.0, color=col, edgecolor="k", lw=0.4, alpha=0.88, label=lbl)
+        ax.bar(xa + (bi - mid_b) * w, means, width=w, yerr=errs, capsize=1.8, color=col, edgecolor="k", lw=0.35, alpha=0.88, label=lbl)
     ax.axhline(0.0, color="k", lw=1.0, ls="--")
     ax.set_xticks(xa); ax.set_xticklabels(lbls_a, fontsize=8.5)
-    ax.set_ylim(-0.12, 0.62)
+    ax.set_ylim(-0.12, 0.64)
     ax.set_ylabel("Paired Diff Δ = Diff-PE − Baseline (mean ± 95% CI)")
     ax.set_title("A. Same-(Snap, Freq) Paired Diff on VLA & TLA Splits")
-    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.8, loc="upper left", ncol=2)
+    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.0, loc="upper left", ncol=2)
 
     # Panel B: Blind HLA-S vs HLA-N & HLA-LRO Per-Array Paired Differences
     ax = axes[0, 1]
@@ -677,12 +753,12 @@ def generate_swellex_paired_figure(summary: Dict[str, object], data: Dict[str, n
     for bi, (mk, lbl, col) in enumerate(baselines):
         means = [paired[mk][c]["mean_diff"] for c in cats_b]
         errs = [1.96 * paired[mk][c]["sem_diff"] for c in cats_b]
-        ax.bar(xb + (bi - 1.5) * w, means, width=w, yerr=errs, capsize=2.0, color=col, edgecolor="k", lw=0.4, alpha=0.88, label=lbl)
+        ax.bar(xb + (bi - mid_b) * w, means, width=w, yerr=errs, capsize=1.8, color=col, edgecolor="k", lw=0.35, alpha=0.88, label=lbl)
     ax.axhline(0.0, color="k", lw=1.0, ls="--")
     ax.set_xticks(xb); ax.set_xticklabels(lbls_b, fontsize=8.2)
     ax.set_ylabel("Paired Diff Δ = Diff-PE − Baseline (mean ± 95% CI)")
-    ax.set_title("B. Blind Cross-Array Paired Diff: HLA-S (+) vs HLA-N (−)")
-    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.8, loc="upper right", ncol=2)
+    ax.set_title("B. Blind Cross-Array Paired Diff: HLA-S vs HLA-N")
+    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.0, loc="upper right", ncol=2)
 
     # Panel C: Snapshot-by-Snapshot HLA-N Behavior Including Exact Official Truth (CPA @ t=46 min Collapse)
     ax = axes[1, 0]
@@ -693,29 +769,44 @@ def generate_swellex_paired_figure(summary: Dict[str, object], data: Dict[str, n
     styles = [
         ("official_truth_ltow89", "Official Truth (Lt=89m)", "k-", 2.2, "o"),
         ("official_truth_ltow40", "Official Truth (Lt=40m)", "k--", 1.7, "s"),
-        ("prior", "Prior", "#8c8c8c", 1.5, "^"),
-        ("saga_ga", "SAGA/GA", "#ff7f0e", 1.7, "D"),
-        ("pinn", "Pure PINN", "#9467bd", 1.7, "v"),
-        ("ad_pe", "AD-PE", "#d62728", 1.7, "P"),
+        ("prior", "Prior", "#8c8c8c", 1.4, "^"),
+        ("saga_ga", "SAGA/GA", "#ff7f0e", 1.6, "D"),
+        ("gp_bo", "GP-BO+PE", "#17becf", 1.6, "x"),
+        ("turbo", "TuRBO+PE", "#2ca02c", 1.6, "+"),
+        ("pinn", "Pure PINN", "#9467bd", 1.6, "v"),
+        ("ad_pe", "AD-PE", "#d62728", 1.6, "P"),
         ("diff_pe", "Diff-PE (Ours)", "#1f77b4", 2.3, "*"),
     ]
     for mk, lbl, ls, lw, marker in styles:
         if mk in hla_bd["models"]:
-            ax.plot(xs, hla_bd["models"][mk]["hlan_train_snaps"], ls, lw=lw, marker=marker, ms=6.5, label=lbl)
+            ax.plot(xs, hla_bd["models"][mk]["hlan_train_snaps"], ls, lw=lw, marker=marker, ms=6.2, label=lbl)
     ax.set_xticks(xs)
     ax.set_xticklabels([f"t={int(tm)} min\n(r={rm:.0f} m)" for tm, rm in zip(snaps, r_hlan)], fontsize=8.5)
-    ax.set_ylim(0.0, 0.45)
+    ax.set_ylim(0.0, 0.48)
     ax.set_ylabel("Mean Normalized Bartlett Power (HLA-N)")
     ax.set_title("C. HLA-N Collapse at CPA (t=46 min, r=711 m) Under Exact Truth")
-    ax.grid(True, alpha=0.3); ax.legend(fontsize=7.5, loc="upper right", ncol=2)
+    ax.grid(True, alpha=0.3); ax.legend(fontsize=6.8, loc="upper right", ncol=2)
 
     # Panel D: 3-Seed Stochastic Baseline Dispersion vs Deterministic AD-PE & Diff-PE
     ax = axes[1, 1]
     d_metrics = [("lfo_overall", "LFO\n(148-388Hz)"), ("lro_overall", "LRO\n(Blind Snap)"), ("hla_hlas", "Blind\nHLA-S"), ("hla_hlan", "Blind\nHLA-N")]
     xd = np.arange(len(d_metrics))
     ms_dict = summary.get("multiseed_stochastic", {})
-    methods_d = [("prior", "Prior", "#b0b0b0"), ("saga_ga", "SAGA/GA (3s)", "#ff7f0e"), ("pinn", "PINN (3s)", "#9467bd"), ("ad_pe", "AD-PE", "#d62728"), ("diff_pe", "Diff-PE (Ours)", "#1f77b4")]
-    w_d = 0.16
+    methods_d = [
+        (mk, lbl, col)
+        for mk, lbl, col in [
+            ("prior", "Prior", "#b0b0b0"),
+            ("saga_ga", "SAGA/GA (3s)", "#ff7f0e"),
+            ("gp_bo", "GP-BO+PE (3s)", "#17becf"),
+            ("turbo", "TuRBO+PE (3s)", "#2ca02c"),
+            ("pinn", "PINN (3s)", "#9467bd"),
+            ("ad_pe", "AD-PE", "#d62728"),
+            ("diff_pe", "Diff-PE (Ours)", "#1f77b4"),
+        ]
+        if mk in summary
+    ]
+    w_d = 0.84 / max(1, len(methods_d))
+    mid_d = 0.5 * (len(methods_d) - 1)
     for mi, (mk, lbl, col) in enumerate(methods_d):
         vals, stds = [], []
         for k_ms, _ in d_metrics:
@@ -727,12 +818,12 @@ def generate_swellex_paired_figure(summary: Dict[str, object], data: Dict[str, n
                 split_map = {"lfo": "bartlett_leave_freq_out", "lro": "bartlett_leave_range_out", "hla": "bartlett_cross_array_hla"}
                 vals.append(float(summary[mk][split_map[split_tag]][arr_tag]))
                 stds.append(0.0)
-        ax.bar(xd + (mi - 2) * w_d, vals, width=w_d, yerr=stds, capsize=2.2, color=col, edgecolor="k", lw=0.4, label=lbl)
+        ax.bar(xd + (mi - mid_d) * w_d, vals, width=w_d, yerr=stds, capsize=2.0, color=col, edgecolor="k", lw=0.35, label=lbl)
     ax.set_xticks(xd); ax.set_xticklabels([x[1] for x in d_metrics], fontsize=8.5)
-    ax.set_ylim(0.0, 0.90)
+    ax.set_ylim(0.0, 0.94)
     ax.set_ylabel("Normalized Bartlett Power (mean ± std)")
     ax.set_title("D. Multi-Seed Stochastic Dispersion (Seeds 2026–2028)")
-    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=7.6, loc="upper right", ncol=2)
+    ax.grid(True, axis="y", alpha=0.3); ax.legend(fontsize=6.8, loc="upper right", ncol=2)
 
     fig.suptitle("Stage 2 Suite B: SWellEx-96 Per-Array Paired Analysis, HLA-N CPA Diagnosis & Multi-Seed Stability", fontsize=12.5, fontweight="bold")
     plt.tight_layout(rect=[0, 0, 1, 0.96])
@@ -744,16 +835,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 2 Suite B: SWellEx-96 VLA+TLA Baseline Comparisons")
     parser.add_argument(
         "--method", nargs="+", default=["all"],
-        choices=["prior", "diff_pe", "saga_ga", "pinn", "ad_pe", "finalize", "all"],
+        choices=["prior", "diff_pe", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe", "finalize", "replot", "all"],
     )
     args = parser.parse_args()
     sel = set(args.method)
     if "all" in sel:
-        sel = {"prior", "diff_pe", "saga_ga", "pinn", "ad_pe", "finalize"}
+        sel = {"prior", "diff_pe", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe", "finalize"}
 
     data = dict(np.load(REPO_ROOT / "data" / "processed" / "swellex96_s5_multiarray.npz"))
     out_dir = REPO_ROOT / "results" / "stage2"
     out_dir.mkdir(parents=True, exist_ok=True)
+    final_path = out_dir / "swellex96_bench_metrics.json"
 
     def _part(k: str) -> Path:
         return out_dir / f"swellex_bench_part_{k}.json"
@@ -761,10 +853,6 @@ def main() -> None:
     def _save(k: str, obj: Dict) -> None:
         with open(_part(k), "w") as f:
             json.dump(obj, f, indent=2)
-
-    def _load(k: str) -> Dict:
-        with open(_part(k), "r") as f:
-            return json.load(f)
 
     if "prior" in sel:
         refs = run_swellex_prior_and_truth(data)
@@ -775,11 +863,23 @@ def main() -> None:
         _save("diff_pe", run_swellex_diff_pe(data))
         print("-> Saved swellex_bench_part_diff_pe.json", flush=True)
     if "saga_ga" in sel:
-        sg_runs = [run_swellex_saga(data, seed=s) for s in SWELLEX_MULTISEEDS]
+        sg_runs = [run_swellex_saga(data, seed=s, max_evals=212) for s in SWELLEX_MULTISEEDS]
         sg_primary = dict(sg_runs[0])
         sg_primary["multiseed"] = _summarize_multiseed_swellex(sg_runs, SWELLEX_MULTISEEDS)
         _save("saga_ga", sg_primary)
         print("-> Saved swellex_bench_part_saga_ga.json (3 seeds)", flush=True)
+    if "gp_bo" in sel:
+        gp_runs = [run_swellex_gp_bo(data, seed=s, max_evals=212) for s in SWELLEX_MULTISEEDS]
+        gp_primary = dict(gp_runs[0])
+        gp_primary["multiseed"] = _summarize_multiseed_swellex(gp_runs, SWELLEX_MULTISEEDS)
+        _save("gp_bo", gp_primary)
+        print("-> Saved swellex_bench_part_gp_bo.json (3 seeds)", flush=True)
+    if "turbo" in sel:
+        tb_runs = [run_swellex_turbo(data, seed=s, max_evals=212) for s in SWELLEX_MULTISEEDS]
+        tb_primary = dict(tb_runs[0])
+        tb_primary["multiseed"] = _summarize_multiseed_swellex(tb_runs, SWELLEX_MULTISEEDS)
+        _save("turbo", tb_primary)
+        print("-> Saved swellex_bench_part_turbo.json (3 seeds)", flush=True)
     if "pinn" in sel:
         pn_runs = [run_swellex_pinn(data, seed=s) for s in SWELLEX_MULTISEEDS]
         pn_primary = dict(pn_runs[0])
@@ -791,42 +891,67 @@ def main() -> None:
         print("-> Saved swellex_bench_part_ad_pe.json", flush=True)
 
     if "finalize" in sel:
-        prior_entry = _load("prior")
-        diff_entry = _load("diff_pe")
-        saga_entry = _load("saga_ga")
-        pinn_entry = _load("pinn")
-        ad_pe_entry = _load("ad_pe")
+        existing: Dict[str, object] = {}
+        if final_path.exists():
+            with open(final_path, "r") as f:
+                existing = json.load(f)
+
+        def _load_or_existing(k: str) -> Dict[str, object]:
+            p = _part(k)
+            if p.exists():
+                with open(p, "r") as f:
+                    return json.load(f)
+            if k in existing:
+                return existing[k]
+            raise FileNotFoundError(f"Missing {p} and not found in {final_path}")
+
+        prior_entry = _load_or_existing("prior")
+        diff_entry = _load_or_existing("diff_pe")
+        saga_entry = _load_or_existing("saga_ga")
+        gp_entry = _load_or_existing("gp_bo")
+        tb_entry = _load_or_existing("turbo")
+        pinn_entry = _load_or_existing("pinn")
+        ad_pe_entry = _load_or_existing("ad_pe")
 
         summary: Dict[str, object] = {
             "prior": prior_entry,
             "saga_ga": saga_entry,
+            "gp_bo": gp_entry,
+            "turbo": tb_entry,
             "pinn": pinn_entry,
             "ad_pe": ad_pe_entry,
             "diff_pe": diff_entry,
         }
         for truth_k in ("official_truth_ltow40", "official_truth_ltow89"):
-            if _part(truth_k).exists():
-                summary[truth_k] = _load(truth_k)
+            if _part(truth_k).exists() or truth_k in existing:
+                summary[truth_k] = _load_or_existing(truth_k)
 
         summary["paired_per_array_vs_diff_pe"] = {
             mk: _paired_array_stats(diff_entry, summary[mk])
-            for mk in ["prior", "saga_ga", "pinn", "ad_pe"]
+            for mk in ["prior", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe"]
+        }
+        summary["paired_per_array_bo_vs_saga"] = {
+            "gp_bo_vs_saga_ga": _paired_array_stats(gp_entry, saga_entry),
+            "turbo_vs_saga_ga": _paired_array_stats(tb_entry, saga_entry),
+            "turbo_vs_gp_bo": _paired_array_stats(tb_entry, gp_entry),
         }
         summary["hla_snap_breakdown"] = _compute_hla_snap_breakdown(summary, data)
         summary["multiseed_seeds"] = SWELLEX_MULTISEEDS
-        summary["multiseed_stochastic"] = {
-            mk: summary[mk]["multiseed"]
-            for mk in ["saga_ga", "pinn"]
-            if isinstance(summary[mk], dict) and "multiseed" in summary[mk]
-        }
+        summary["multiseed_stochastic"] = {}
+        existing_ms = existing.get("multiseed_stochastic", {}) if isinstance(existing, dict) else {}
+        for mk in ["saga_ga", "gp_bo", "turbo", "pinn"]:
+            if isinstance(summary[mk], dict) and "multiseed" in summary[mk]:
+                summary["multiseed_stochastic"][mk] = summary[mk]["multiseed"]
+            elif mk in existing_ms:
+                summary["multiseed_stochastic"][mk] = existing_ms[mk]
 
-        with open(out_dir / "swellex96_bench_metrics.json", "w") as f:
+        with open(final_path, "w") as f:
             json.dump(summary, f, indent=2)
         generate_swellex_bench_figure(summary, data, out_dir)
         generate_swellex_paired_figure(summary, data, out_dir)
 
         print("\n=== SUITE B: REAL SWELLEX-96 (VLA+TLA) BASELINE SUMMARY ===", flush=True)
-        for mk in ["prior", "saga_ga", "pinn", "ad_pe", "diff_pe", "official_truth_ltow40", "official_truth_ltow89"]:
+        for mk in ["prior", "saga_ga", "gp_bo", "turbo", "pinn", "ad_pe", "diff_pe", "official_truth_ltow40", "official_truth_ltow89"]:
             if mk not in summary:
                 continue
             m = summary[mk]
@@ -837,20 +962,19 @@ def main() -> None:
             b_hn = m["bartlett_cross_array_hla"]["hlan"]
             b_hs = m["bartlett_cross_array_hla"]["hlas"]
             print(
-                f"  {mk:22s} | SSP={m['ssp_rmse_ms']:.3f} | TLA={m['tla_tilt_deg']:.2f}deg | "
+                f"  {mk:22s} | evals={m.get('n_forward_evals', 0):4d} t={m.get('elapsed_s', 0.0):5.1f}s | "
+                f"SSP={m['ssp_rmse_ms']:.3f} | TLA={m['tla_tilt_deg']:.2f}deg | "
                 f"Train/LFO/LRO/HLA=({b_tr:.3f}/{b_lfo:.3f}/{b_lro:.3f}/{b_hla:.3f}) "
                 f"[HLA-N={b_hn:.3f}, HLA-S={b_hs:.3f}]",
                 flush=True,
             )
 
-        print("\n--- Per-Array Paired Diffs (Diff-PE - Baseline) ---", flush=True)
-        for mk in ["prior", "saga_ga", "pinn", "ad_pe"]:
-            pm = summary["paired_per_array_vs_diff_pe"][mk]
-            parts = []
-            for ck in ["train_vla", "train_tla", "lfo_overall", "lro_overall", "hla_hlas", "hla_hlan", "hla_overall"]:
-                st = pm[ck]
-                parts.append(f"{ck}={st['mean_diff']:+.4f}(w={st['wins']}/{st['n_pairs']},p={st['wilcoxon_p']:.2e})")
-            print(f"  vs {mk:8s}: " + " | ".join(parts), flush=True)
+    if "replot" in sel:
+        with open(final_path, "r") as f:
+            summary = json.load(f)
+        generate_swellex_bench_figure(summary, data, out_dir)
+        generate_swellex_paired_figure(summary, data, out_dir)
+        print("-> Replotted Suite B figures from swellex96_bench_metrics.json", flush=True)
 
 
 if __name__ == "__main__":
