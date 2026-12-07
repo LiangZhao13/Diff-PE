@@ -70,6 +70,60 @@ def _weighted_pearson_r(tl_mod: np.ndarray, rl_obs: np.ndarray, sl_hat: np.ndarr
     return float(np.sum(ww * dx * dy) / den)
 
 
+def _profile_sl(tl_fk: np.ndarray, rl_fk: np.ndarray, w_fk: np.ndarray) -> np.ndarray:
+    """Analytically profile unknown ship source level SL(f) over valid bins of shape (F, K_sub)."""
+    w_sum = np.sum(w_fk, axis=-1, keepdims=True)
+    num = np.sum(w_fk * (rl_fk + tl_fk), axis=-1, keepdims=True)
+    return np.where(w_sum > 0.0, num / np.maximum(w_sum, 1e-12), 0.0)
+
+
+def _ship_metrics_breakdown(
+    tl_fk: np.ndarray,
+    rl_fk: np.ndarray,
+    sl_f1: np.ndarray,
+    w_fk: np.ndarray,
+    freqs_hz: Sequence[float],
+) -> Dict[str, object]:
+    """Compute overall RMSE, MAE, weighted Pearson r, bin count, and per-frequency metrics."""
+    mask = (w_fk > 0) & np.isfinite(rl_fk) & np.isfinite(tl_fk)
+    n_bins = int(np.sum(mask))
+    if n_bins == 0:
+        return {"rmse_db": float("nan"), "mae_db": float("nan"), "pearson_r": 0.0, "n_bins": 0, "per_freq": []}
+    diff = (sl_f1 - tl_fk) - rl_fk
+    ww = np.where(mask, w_fk, 0.0)
+    w_tot = max(float(np.sum(ww)), 1e-12)
+    rmse_db = math.sqrt(float(np.sum(ww * diff * diff) / w_tot))
+    mae_db = float(np.sum(ww * np.abs(diff)) / w_tot)
+    pearson_r = _weighted_pearson_r(tl_fk, rl_fk, sl_f1, ww)
+
+    per_freq = []
+    for fi, fv in enumerate(freqs_hz):
+        mf = mask[fi]
+        nf = int(np.sum(mf))
+        if nf < 2:
+            continue
+        wf = ww[fi]
+        wf_tot = max(float(np.sum(wf)), 1e-12)
+        df = diff[fi]
+        rmse_f = math.sqrt(float(np.sum(wf * df * df) / wf_tot))
+        mae_f = float(np.sum(wf * np.abs(df)) / wf_tot)
+        r_f = _weighted_pearson_r(tl_fk[fi : fi + 1], rl_fk[fi : fi + 1], sl_f1[fi : fi + 1], wf[None, :])
+        per_freq.append({
+            "freq_hz": float(fv),
+            "rmse_db": rmse_f,
+            "mae_db": mae_f,
+            "pearson_r": r_f,
+            "n_bins": nf,
+        })
+    return {
+        "rmse_db": rmse_db,
+        "mae_db": mae_db,
+        "pearson_r": pearson_r,
+        "n_bins": n_bins,
+        "per_freq": per_freq,
+    }
+
+
 class OOISiteSystem(nn.Module):
     """Joint SSP + 2-layer Cascadia geoacoustic + per-ship nuisance + Phase-2 residual."""
 
@@ -254,6 +308,8 @@ def _eval_ships(
 def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
     """Run Stage 1 inversion, blind cross-ship TL test, and SVGD UQ for Shelf or Slope."""
     t_start = time.time()
+    torch.manual_seed(2026)
+    np.random.seed(2026)
     data = dict(np.load(npz_path, allow_pickle=False))
     freqs = data["freqs"]
     n_ships = int(data["r_samples"].shape[0])
@@ -329,24 +385,48 @@ def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
     sys_mod.ssp.range_dependent = False
     sys_mod.geo.set_range_dependent(False)
 
-    def _eval_blind_subset(label: str, optimize_zs: bool = False) -> Dict[str, object]:
+    def _eval_blind_subset(
+        label: str,
+        optimize_zs: bool = True,
+        z_s_train_mean: Optional[float] = None,
+    ) -> Dict[str, object]:
         per_ship = []
+        freqs_act = [float(x) for x in freqs[f_full]]
         with torch.no_grad():
             res_fix = _eval_ships(
                 sys_mod, data, test_idx, f_full, grid, solvers["S3_full"], z_hyd, h_bathy_grid,
                 is_train=False, z_s_override=None, w_w1=5.0, w_grad=0.03,
             )
+            tl_tm = sl_tm = None
+            if z_s_train_mean is not None:
+                res_tm = _eval_ships(
+                    sys_mod, data, test_idx, f_full, grid, solvers["S3_full"], z_hyd, h_bathy_grid,
+                    is_train=False, z_s_override=torch.full((len(test_idx),), float(z_s_train_mean)),
+                    w_w1=5.0, w_grad=0.03,
+                )
+                tl_tm = res_tm["tl_mod"].numpy()
+                sl_tm = res_tm["sl_hat"].numpy()
+
         tl_fix = res_fix["tl_mod"].numpy()
         rl_fix = res_fix["rl_obs"].numpy()
         w_fix = res_fix["w_obs"].numpy()
         sl_fix = res_fix["sl_hat"].numpy()
 
-        # Optional 1D scalar z_s scan per blind test ship (env fields held completely fixed!)
+        # Pre-compute split index (median active range bin) for causal half-track z_s adaptation per ship
+        split_cols = []
+        for bi in range(len(test_idx)):
+            v_cols = np.where(np.sum(w_fix[bi], axis=0) > 0.0)[0]
+            k_mid = int(v_cols[max(1, len(v_cols) // 2)]) if len(v_cols) >= 4 else (w_fix.shape[-1] // 2)
+            split_cols.append(k_mid)
+
+        # 1D scalar z_s scan (env held strictly fixed!) returning BOTH full-track and causal half-track metrics
         zs_prof_vals = np.full(len(test_idx), sys_mod.z_s_init)
+        zs_half_vals = np.full(len(test_idx), sys_mod.z_s_init)
+        best_half_fit_rmse = np.full(len(test_idx), float("inf"))
+        tl_cand_cache: List[Tuple[float, np.ndarray, np.ndarray]] = []
         if optimize_zs:
             cand_zs = np.linspace(sys_mod.z_s_bounds[0], sys_mod.z_s_bounds[1], 7)
             best_rmse = np.full(len(test_idx), float("inf"))
-            # Run single forward pass per candidate z_s -> only 7 no_grad passes!
             for zs_c in cand_zs:
                 with torch.no_grad():
                     res_c = _eval_ships(
@@ -355,66 +435,135 @@ def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
                         w_w1=5.0, w_grad=0.03,
                     )
                 t_c = res_c["tl_mod"].numpy()
-                r_c = res_c["rl_obs"].numpy()
-                w_c = res_c["w_obs"].numpy()
                 s_c = res_c["sl_hat"].numpy()
+                tl_cand_cache.append((float(zs_c), t_c, s_c))
                 for bi in range(len(test_idx)):
-                    diff = (s_c[bi] - t_c[bi]) - r_c[bi]
-                    rm_b = math.sqrt(float(np.sum(w_c[bi] * diff * diff) / max(np.sum(w_c[bi]), 1e-8)))
+                    diff = (s_c[bi] - t_c[bi]) - rl_fix[bi]
+                    rm_b = math.sqrt(float(np.sum(w_fix[bi] * diff * diff) / max(np.sum(w_fix[bi]), 1e-8)))
                     if rm_b < best_rmse[bi]:
                         best_rmse[bi] = rm_b
                         zs_prof_vals[bi] = float(zs_c)
-            with torch.no_grad():
-                res_pr = _eval_ships(
-                    sys_mod, data, test_idx, f_full, grid, solvers["S3_full"], z_hyd, h_bathy_grid,
-                    is_train=False, z_s_override=torch.tensor(zs_prof_vals, dtype=RDTYPE),
-                    w_w1=5.0, w_grad=0.03,
-                )
-            tl_pr = res_pr["tl_mod"].numpy()
-            sl_pr = res_pr["sl_hat"].numpy()
+
+                    k_sp = split_cols[bi]
+                    w_h1 = w_fix[bi, :, :k_sp]
+                    rl_h1 = rl_fix[bi, :, :k_sp]
+                    tl_h1 = t_c[bi, :, :k_sp]
+                    sl_h1 = _profile_sl(tl_h1, rl_h1, w_h1)
+                    d_h1 = (sl_h1 - tl_h1) - rl_h1
+                    rm_h1 = math.sqrt(float(np.sum(w_h1 * d_h1 * d_h1) / max(np.sum(w_h1), 1e-8)))
+                    if rm_h1 < best_half_fit_rmse[bi]:
+                        best_half_fit_rmse[bi] = rm_h1
+                        zs_half_vals[bi] = float(zs_c)
+
+            tl_pr = np.zeros_like(tl_fix)
+            sl_pr = np.zeros_like(sl_fix)
+            tl_half_full = np.zeros_like(tl_fix)
+            for bi in range(len(test_idx)):
+                idx_full = min(range(len(tl_cand_cache)), key=lambda ii: abs(tl_cand_cache[ii][0] - zs_prof_vals[bi]))
+                idx_half = min(range(len(tl_cand_cache)), key=lambda ii: abs(tl_cand_cache[ii][0] - zs_half_vals[bi]))
+                tl_pr[bi] = tl_cand_cache[idx_full][1][bi]
+                sl_pr[bi] = tl_cand_cache[idx_full][2][bi]
+                tl_half_full[bi] = tl_cand_cache[idx_half][1][bi]
         else:
             tl_pr, sl_pr = tl_fix, sl_fix
+            tl_half_full = tl_fix
 
-        rmses_fix, corrs_fix, rmses_pr, corrs_pr = [], [], [], []
+        rmses_fix, maes_fix, corrs_fix = [], [], []
+        rmses_pr, maes_pr, corrs_pr = [], [], []
+        rmses_tm, rmses_half_eval, maes_half_eval, corrs_half_eval = [], [], [], []
+        rmses_fix_half_eval = []
+
         for bi, s_glob in enumerate(test_idx):
-            d_f = (sl_fix[bi] - tl_fix[bi]) - rl_fix[bi]
-            rmse_f = math.sqrt(float(np.sum(w_fix[bi] * d_f * d_f) / max(np.sum(w_fix[bi]), 1e-8)))
-            r_f = _weighted_pearson_r(tl_fix[bi], rl_fix[bi], sl_fix[bi], w_fix[bi])
-            rmses_fix.append(rmse_f); corrs_fix.append(r_f)
+            m_fix = _ship_metrics_breakdown(tl_fix[bi], rl_fix[bi], sl_fix[bi], w_fix[bi], freqs_act)
+            m_pr = _ship_metrics_breakdown(tl_pr[bi], rl_fix[bi], sl_pr[bi], w_fix[bi], freqs_act)
+            rmses_fix.append(m_fix["rmse_db"]); maes_fix.append(m_fix["mae_db"]); corrs_fix.append(m_fix["pearson_r"])
+            rmses_pr.append(m_pr["rmse_db"]); maes_pr.append(m_pr["mae_db"]); corrs_pr.append(m_pr["pearson_r"])
 
-            d_p = (sl_pr[bi] - tl_pr[bi]) - rl_fix[bi]
-            rmse_p = math.sqrt(float(np.sum(w_fix[bi] * d_p * d_p) / max(np.sum(w_fix[bi]), 1e-8)))
-            r_p = _weighted_pearson_r(tl_pr[bi], rl_fix[bi], sl_pr[bi], w_fix[bi])
-            rmses_pr.append(rmse_p); corrs_pr.append(r_p)
+            m_tm = None
+            if tl_tm is not None and sl_tm is not None:
+                m_tm = _ship_metrics_breakdown(tl_tm[bi], rl_fix[bi], sl_tm[bi], w_fix[bi], freqs_act)
+                rmses_tm.append(m_tm["rmse_db"])
 
-            per_ship.append(
-                {
-                    "ship_idx": int(s_glob),
-                    "mmsi": int(data["mmsis"][s_glob]),
-                    "name": ship_names[s_glob],
-                    "cpa_m": float(np.min(data["r_samples"][s_glob][data["r_samples"][s_glob] > 0])),
-                    "rmse_fixed_zs_db": rmse_f,
-                    "pearson_r_fixed_zs": r_f,
-                    "rmse_profiled_zs_db": rmse_p,
-                    "pearson_r_profiled_zs": r_p,
-                    "z_s_profiled_m": float(zs_prof_vals[bi]),
+            # Causal half-track out-of-sample evaluation (k >= split_cols[bi])
+            k_sp = split_cols[bi]
+            w_e = w_fix[bi, :, k_sp:]
+            rl_e = rl_fix[bi, :, k_sp:]
+            tl_he = tl_half_full[bi, :, k_sp:]
+            sl_he = _profile_sl(tl_he, rl_e, w_e)
+            m_half_eval = _ship_metrics_breakdown(tl_he, rl_e, sl_he, w_e, freqs_act)
+            tl_fe = tl_fix[bi, :, k_sp:]
+            sl_fe = _profile_sl(tl_fe, rl_e, w_e)
+            m_fix_half = _ship_metrics_breakdown(tl_fe, rl_e, sl_fe, w_e, freqs_act)
+            rmses_half_eval.append(m_half_eval["rmse_db"])
+            maes_half_eval.append(m_half_eval["mae_db"])
+            corrs_half_eval.append(m_half_eval["pearson_r"])
+            rmses_fix_half_eval.append(m_fix_half["rmse_db"])
+
+            entry = {
+                "ship_idx": int(s_glob),
+                "mmsi": int(data["mmsis"][s_glob]),
+                "name": ship_names[s_glob],
+                "cpa_m": float(np.min(data["r_samples"][s_glob][data["r_samples"][s_glob] > 0])),
+                "z_s_nominal_m": float(sys_mod.z_s_init),
+                "rmse_fixed_zs_db": float(m_fix["rmse_db"]),
+                "mae_fixed_zs_db": float(m_fix["mae_db"]),
+                "pearson_r_fixed_zs": float(m_fix["pearson_r"]),
+                "n_bins": int(m_fix["n_bins"]),
+                "per_freq_fixed_zs": m_fix["per_freq"],
+                "z_s_profiled_m": float(zs_prof_vals[bi]),
+                "rmse_profiled_zs_db": float(m_pr["rmse_db"]),
+                "mae_profiled_zs_db": float(m_pr["mae_db"]),
+                "pearson_r_profiled_zs": float(m_pr["pearson_r"]),
+                "per_freq_profiled_zs": m_pr["per_freq"],
+                "half_track_adapted": {
+                    "split_col": int(k_sp),
+                    "z_s_fit_first_half_m": float(zs_half_vals[bi]),
+                    "fit_half_rmse_db": float(best_half_fit_rmse[bi]),
+                    "eval_half_rmse_db": float(m_half_eval["rmse_db"]),
+                    "eval_half_mae_db": float(m_half_eval["mae_db"]),
+                    "eval_half_pearson_r": float(m_half_eval["pearson_r"]),
+                    "eval_half_n_bins": int(m_half_eval["n_bins"]),
+                    "matched_fixed_nom_eval_half_rmse_db": float(m_fix_half["rmse_db"]),
+                },
+            }
+            if m_tm is not None:
+                entry["fixed_train_mean_zs"] = {
+                    "z_s_m": float(z_s_train_mean),
+                    "rmse_db": float(m_tm["rmse_db"]),
+                    "mae_db": float(m_tm["mae_db"]),
+                    "pearson_r": float(m_tm["pearson_r"]),
                 }
-            )
-        return {
+            per_ship.append(entry)
+
+        out_sub: Dict[str, object] = {
             "label": label,
             "mean_rmse_fixed_zs_db": float(np.mean(rmses_fix)),
+            "mean_mae_fixed_zs_db": float(np.mean(maes_fix)),
             "mean_pearson_r_fixed_zs": float(np.mean(corrs_fix)),
             "mean_rmse_profiled_zs_db": float(np.mean(rmses_pr)),
+            "mean_mae_profiled_zs_db": float(np.mean(maes_pr)),
             "mean_pearson_r_profiled_zs": float(np.mean(corrs_pr)),
+            "mean_rmse_half_track_eval_db": float(np.mean(rmses_half_eval)),
+            "mean_mae_half_track_eval_db": float(np.mean(maes_half_eval)),
+            "mean_pearson_r_half_track_eval": float(np.mean(corrs_half_eval)),
+            "mean_rmse_fixed_nom_half_eval_db": float(np.mean(rmses_fix_half_eval)),
             "per_ship": per_ship,
             "tl_first_blind": tl_pr[0].tolist(),
             "sl_first_blind": sl_pr[0].tolist(),
+            "tl_first_blind_fixed": tl_fix[0].tolist(),
+            "sl_first_blind_fixed": sl_fix[0].tolist(),
         }
+        if rmses_tm:
+            out_sub["z_s_train_mean_m"] = float(z_s_train_mean)
+            out_sub["mean_rmse_train_mean_zs_db"] = float(np.mean(rmses_tm))
+        return out_sub
 
-    blind_prior = _eval_blind_subset("Prior Climatology", optimize_zs=False)
+    blind_prior = _eval_blind_subset("Prior Climatology", optimize_zs=True, z_s_train_mean=None)
     print(
         f"  Prior Blind Test ({len(test_idx)} ships): "
-        f"RMSE={blind_prior['mean_rmse_fixed_zs_db']:.3f} dB, r={blind_prior['mean_pearson_r_fixed_zs']:.3f}",
+        f"RMSE_fixed={blind_prior['mean_rmse_fixed_zs_db']:.3f} dB (r={blind_prior['mean_pearson_r_fixed_zs']:.3f}) | "
+        f"RMSE_half={blind_prior['mean_rmse_half_track_eval_db']:.3f} dB | "
+        f"RMSE_fit={blind_prior['mean_rmse_profiled_zs_db']:.3f} dB (r={blind_prior['mean_pearson_r_profiled_zs']:.3f})",
         flush=True,
     )
 
@@ -512,10 +661,13 @@ def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
         zs_train, dr_train = sys_mod.mismatch.ship_nuisances()
         g_map = {k: float(v.item()) for k, v in sys_mod.geo.forward_global().items()}
 
-    blind_inv = _eval_blind_subset("Diff-PE Inverted", optimize_zs=True)
+    blind_inv = _eval_blind_subset(
+        "Diff-PE Inverted", optimize_zs=True, z_s_train_mean=float(zs_train.mean().item())
+    )
     print(
         f"  Diff-PE Blind Test ({len(test_idx)} ships): "
         f"RMSE_fixed={blind_inv['mean_rmse_fixed_zs_db']:.3f} dB (r={blind_inv['mean_pearson_r_fixed_zs']:.3f}) | "
+        f"RMSE_half={blind_inv['mean_rmse_half_track_eval_db']:.3f} dB | "
         f"RMSE_prof={blind_inv['mean_rmse_profiled_zs_db']:.3f} dB (r={blind_inv['mean_pearson_r_profiled_zs']:.3f})",
         flush=True,
     )
@@ -693,7 +845,8 @@ def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
             "r_km": (data["r_samples"][blind0] / 1000.0).tolist(),
             "rl_obs": data["rl_obs"][blind0][f_full].tolist(),
             "w_obs": data["weights"][blind0][f_full].tolist(),
-            "prior_pred_rl": (np.array(blind_prior["sl_first_blind"]) - np.array(blind_prior["tl_first_blind"])).tolist(),
+            "prior_pred_rl": (np.array(blind_prior["sl_first_blind_fixed"]) - np.array(blind_prior["tl_first_blind_fixed"])).tolist(),
+            "prior_pred_rl_fitted": (np.array(blind_prior["sl_first_blind"]) - np.array(blind_prior["tl_first_blind"])).tolist(),
             "inv_pred_rl_mean": tl_sum["mean"].tolist(),
             "inv_pred_rl_lo": tl_sum["ci_low"].tolist(),
             "inv_pred_rl_hi": tl_sum["ci_high"].tolist(),
@@ -769,27 +922,32 @@ def plot_ooi_figures(res_shelf: Dict, res_slope: Dict, out_dir: Path) -> None:
     ax.grid(True, axis="x", alpha=0.3)
     ax.legend(fontsize=8)
 
-    # Panel D: Blind Cross-Ship TL Generalization (Prior vs Diff-PE Fixed z_s & Profiled z_s)
+    # Panel D: Apples-to-Apples Blind Cross-Ship TL Generalization (Prior vs Diff-PE, Fixed z_s vs Fitted z_s)
     ax = axes[1, 1]
     sites = ["Oregon Shelf (80 m)\nBlind Ships", "Oregon Slope (2900 m)\nBlind Ships"]
     x = np.arange(len(sites))
-    w = 0.24
-    v_prior = [res_shelf["blind_prior"]["mean_rmse_fixed_zs_db"], res_slope["blind_prior"]["mean_rmse_fixed_zs_db"]]
-    v_fix = [res_shelf["blind_inverted"]["mean_rmse_fixed_zs_db"], res_slope["blind_inverted"]["mean_rmse_fixed_zs_db"]]
-    v_prof = [res_shelf["blind_inverted"]["mean_rmse_profiled_zs_db"], res_slope["blind_inverted"]["mean_rmse_profiled_zs_db"]]
-    ax.bar(x - w, v_prior, width=w, color="lightgray", edgecolor="k", label="Uninverted Prior")
-    ax.bar(x, v_fix, width=w, color="#ff7f0e", label="Diff-PE (Fixed Nom. z_s)")
-    ax.bar(x + w, v_prof, width=w, color="#1f77b4", label="Diff-PE (Profiled z_s)")
-    for xi, vp, vf, vpr in zip(x, v_prior, v_fix, v_prof):
-        ax.text(xi - w, vp + 0.1, f"{vp:.2f}", ha="center", va="bottom", fontsize=8)
-        ax.text(xi, vf + 0.1, f"{vf:.2f}", ha="center", va="bottom", fontsize=8)
-        ax.text(xi + w, vpr + 0.1, f"{vpr:.2f}", ha="center", va="bottom", fontsize=8)
+    w = 0.19
+    v_pfix = [res_shelf["blind_prior"]["mean_rmse_fixed_zs_db"], res_slope["blind_prior"]["mean_rmse_fixed_zs_db"]]
+    v_dfix = [res_shelf["blind_inverted"]["mean_rmse_fixed_zs_db"], res_slope["blind_inverted"]["mean_rmse_fixed_zs_db"]]
+    v_pfit = [res_shelf["blind_prior"]["mean_rmse_profiled_zs_db"], res_slope["blind_prior"]["mean_rmse_profiled_zs_db"]]
+    v_dfit = [res_shelf["blind_inverted"]["mean_rmse_profiled_zs_db"], res_slope["blind_inverted"]["mean_rmse_profiled_zs_db"]]
+    bars = [
+        (-1.5 * w, v_pfix, "#d0d0d0", "Prior (Fixed Nom. z_s)"),
+        (-0.5 * w, v_dfix, "#ff7f0e", "Diff-PE (Fixed Nom. z_s)"),
+        (0.5 * w, v_pfit, "#888888", "Prior (Fitted Target z_s)"),
+        (1.5 * w, v_dfit, "#1f77b4", "Diff-PE (Fitted Target z_s)"),
+    ]
+    for off, vals, col_b, lbl_b in bars:
+        ax.bar(x + off, vals, width=w, color=col_b, edgecolor="k", lw=0.5, label=lbl_b)
+        for xi, val in zip(x, vals):
+            ax.text(xi + off, val + 0.08, f"{val:.2f}", ha="center", va="bottom", fontsize=7.5)
     ax.set_xticks(x)
     ax.set_xticklabels(sites)
     ax.set_ylabel("Blind Cross-Ship Relative TL RMSE (dB)")
-    ax.set_title("Blind Ship-of-Opportunity TL Prediction Error")
+    ax.set_title("Blind Ship TL: Zero-Shot Fixed vs Target-Fitted z_s")
+    ax.set_ylim(0.0, max(v_pfix) + 1.2)
     ax.grid(True, axis="y", alpha=0.3)
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=7.3, ncol=2)
 
     plt.tight_layout()
     fig.savefig(out_dir / "ooi_shelf_slope_inversion.png", dpi=180)
@@ -818,8 +976,8 @@ def plot_ooi_figures(res_shelf: Dict, res_slope: Dict, out_dir: Path) -> None:
             ax = axes[row_i, col_i]
             valid = (r_km > 0) & (w_o[fi] > 0)
             ax.plot(r_km[valid], rl_o[fi, valid], "ko", ms=3.5, alpha=0.75, label="Obs. Ship RL (OOI + AIS)")
-            ax.plot(r_km[valid], rl_p[fi, valid], "--", color="gray", lw=1.6, label="Prior Climatology TL")
-            ax.plot(r_km[valid], rl_m[fi, valid], "-", color=col, lw=2.0, label="Diff-PE Posterior Mean")
+            ax.plot(r_km[valid], rl_p[fi, valid], "--", color="gray", lw=1.6, label="Prior Climatology (Fixed z_s)")
+            ax.plot(r_km[valid], rl_m[fi, valid], "-", color=col, lw=2.0, label="Diff-PE Posterior Mean (Fit z_s)")
             ax.fill_between(r_km[valid], rl_lo[fi, valid], rl_hi[fi, valid], color=col, alpha=0.22, label="95% Post. Pred. Band")
             ax.set_xlabel("Source-Hydrophone Range (km)")
             ax.set_ylabel("Received Level (dB rel.)")
@@ -829,6 +987,75 @@ def plot_ooi_figures(res_shelf: Dict, res_slope: Dict, out_dir: Path) -> None:
 
     plt.tight_layout()
     fig.savefig(out_dir / "ooi_cross_ship_tl.png", dpi=180)
+    plt.close(fig)
+
+    # Figure 3: Per-Ship Breakdown (Zero-Shot Fixed vs Half-Track Causal vs Full-Fit) & Per-Frequency RMSE
+    fig, axes = plt.subplots(1, 2, figsize=(15.0, 5.5))
+    ax = axes[0]
+    ship_labels = []
+    p_fix_s, d_fix_s, p_half_s, d_half_s, p_full_s, d_full_s = [], [], [], [], [], []
+    for st_tag, r_st in [("Shelf", res_shelf), ("Slope", res_slope)]:
+        for ps_p, ps_d in zip(r_st["blind_prior"]["per_ship"], r_st["blind_inverted"]["per_ship"]):
+            short_nm = ps_d["name"].replace("ROBERT GORDON ", "R.G. ")
+            ship_labels.append(f"{short_nm}\n({st_tag})")
+            p_fix_s.append(ps_p["rmse_fixed_zs_db"])
+            d_fix_s.append(ps_d["rmse_fixed_zs_db"])
+            p_half_s.append(ps_p["half_track_adapted"]["eval_half_rmse_db"])
+            d_half_s.append(ps_d["half_track_adapted"]["eval_half_rmse_db"])
+            p_full_s.append(ps_p["rmse_profiled_zs_db"])
+            d_full_s.append(ps_d["rmse_profiled_zs_db"])
+
+    xs = np.arange(len(ship_labels))
+    bw = 0.13
+    series = [
+        (-2.5 * bw, p_fix_s, "#d9d9d9", "Prior Fixed z_s"),
+        (-1.5 * bw, d_fix_s, "#ff7f0e", "Diff-PE Fixed z_s"),
+        (-0.5 * bw, p_half_s, "#a6a6a6", "Prior Half-Track z_s"),
+        (0.5 * bw, d_half_s, "#2ca02c", "Diff-PE Half-Track z_s"),
+        (1.5 * bw, p_full_s, "#6b6b6b", "Prior Full-Fit z_s"),
+        (2.5 * bw, d_full_s, "#1f77b4", "Diff-PE Full-Fit z_s"),
+    ]
+    for off, vals, col_s, lbl_s in series:
+        ax.bar(xs + off, vals, width=bw, color=col_s, edgecolor="k", lw=0.35, label=lbl_s)
+    ax.axvline(1.5, color="k", ls=":", lw=1.0, alpha=0.6)
+    ax.set_xticks(xs)
+    ax.set_xticklabels(ship_labels, fontsize=8.5)
+    ax.set_ylabel("Relative TL RMSE (dB)")
+    ax.set_title("Per-Ship Blind Generalization: Fixed vs Adapted z_s")
+    ax.grid(True, axis="y", alpha=0.3)
+    ax.legend(fontsize=7.2, ncol=2, loc="upper right")
+
+    ax = axes[1]
+    for st_tag, r_st, ls_st, m_st in [("Shelf", res_shelf, "-", "o"), ("Slope", res_slope, "--", "s")]:
+        for mode_key, lbl_mode, col_mode in [
+            ("per_freq_fixed_zs", "Fixed z_s", None),
+            ("per_freq_profiled_zs", "Fitted z_s", None),
+        ]:
+            for src_key, src_lbl, base_col in [
+                ("blind_prior", "Prior", "#808080" if mode_key == "per_freq_fixed_zs" else "#404040"),
+                ("blind_inverted", "Diff-PE", "#ff7f0e" if mode_key == "per_freq_fixed_zs" else "#1f77b4"),
+            ]:
+                freq_acc: Dict[float, List[float]] = {}
+                for ps in r_st[src_key]["per_ship"]:
+                    for item in ps[mode_key]:
+                        freq_acc.setdefault(float(item["freq_hz"]), []).append(float(item["rmse_db"]))
+                fs = sorted(freq_acc.keys())
+                ys = [float(np.mean(freq_acc[f])) for f in fs]
+                ax.plot(fs, ys, linestyle=ls_st, marker=m_st, color=base_col, ms=4.2, lw=1.7, label=f"{st_tag} {src_lbl} ({lbl_mode})")
+    ax.set_xscale("log")
+    ax.set_xticks([40, 50, 63, 80, 100, 125, 160, 200, 240])
+    ax.xaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+    ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.tick_params(axis="x", which="minor", bottom=False)
+    ax.set_ylim(1.7, 10.2)
+    ax.set_xlabel("Frequency (Hz)")
+    ax.set_ylabel("Mean Blind-Ship TL RMSE (dB)")
+    ax.set_title("Per-Frequency Blind TL RMSE Across Held-Out Ships")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=6.8, ncol=2, loc="upper right")
+
+    plt.tight_layout()
+    fig.savefig(out_dir / "ooi_blind_per_ship_breakdown.png", dpi=180)
     plt.close(fig)
 
 

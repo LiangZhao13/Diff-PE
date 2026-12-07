@@ -257,7 +257,9 @@ def run_prior_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[s
     )
 
 
-def run_saga_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[str, object]:
+def run_saga_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int = 2026) -> Dict[str, object]:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
     f_tr = data["train_freq_idx"]
     freqs_tr = data["freqs"][f_tr]
     z = grid.z_coords(torch.device("cpu"), RDTYPE)
@@ -337,7 +339,7 @@ def run_saga_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[st
         return np.array(losses, dtype=np.float64)
 
     print("\n================ [Suite A] SAGA/GA + Powell Baseline ================", flush=True)
-    res_sg = run_saga_ga(_eval_batch, bounds=bounds, x_init=x_init, pop_size=24, n_gens=14, powell_maxfev=80, seed=2026, verbose=True)
+    res_sg = run_saga_ga(_eval_batch, bounds=bounds, x_init=x_init, pop_size=24, n_gens=14, powell_maxfev=80, seed=seed, verbose=True)
     bx = res_sg["best_x"]
 
     ssp = PhysicsRegularizedSSP(data["z_eof"], data["c_bg"], data["eof_basis"], data["eof_stds"], r_max=4200.0, z_max_water=210.0, range_dependent=False, use_neural_residual=False, dtype=RDTYPE)
@@ -358,7 +360,9 @@ def run_saga_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[st
     )
 
 
-def run_pinn_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[str, object]:
+def run_pinn_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int = 2026) -> Dict[str, object]:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
     f_tr = data["train_freq_idx"]
     freqs_tr = data["freqs"][f_tr]
     inits = {str(k): float(v) for k, v in zip(data["init_names"], data["init_vals"])}
@@ -392,7 +396,7 @@ def run_pinn_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[st
         r_max=4200.0, z_max=340.0, receivers=receivers,
         n_iters=700, n_col=1024, lr=2.5e-3, sponge_fraction=grid.sponge_fraction,
         priors=PhysicsPriors(w_eof=0.25, w_hamilton=0.20, w_geo_prior=0.02),
-        seed=2026, verbose=True,
+        seed=seed, verbose=True,
     )
 
     # Also measure internal PINN surrogate 2D TL error & Bartlett vs Diff-PE forward
@@ -429,7 +433,9 @@ def run_pinn_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[st
     )
 
 
-def run_ad_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[str, object]:
+def run_ad_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int = 2026) -> Dict[str, object]:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
     f_tr = data["train_freq_idx"]
     freqs_tr = data["freqs"][f_tr]
     z = grid.z_coords(torch.device("cpu"), RDTYPE)
@@ -480,8 +486,10 @@ def run_ad_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[s
     )
 
 
-def run_diff_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict[str, object]:
+def run_diff_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int = 2026, run_uq: bool = True) -> Dict[str, object]:
     t_start = time.time()
+    torch.manual_seed(seed)
+    np.random.seed(seed)
     all_freqs = data["freqs"]
     f_tr = data["train_freq_idx"]
     z = grid.z_coords(torch.device("cpu"), RDTYPE)
@@ -653,6 +661,8 @@ def run_diff_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid) -> Dict
 
     res_vla.set_enabled(False)
     res_tla.set_enabled(False)
+    if not run_uq:
+        return metrics
 
     # SVGD + Diagonal Laplace Bayesian UQ on [eof_z(4), eof_range_0(2), geo.u_global(6), vla_tilt_e(1), tla_tilt_u(1)]
     print("  Running SVGD Bayesian UQ (12 particles x 10 iters) + Laplace cross-check...", flush=True)

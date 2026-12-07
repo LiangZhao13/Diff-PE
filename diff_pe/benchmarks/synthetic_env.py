@@ -289,3 +289,120 @@ def generate_synthetic_slope_front_benchmark(
     }
     np.savez(cache_p, **out)
     return out
+
+
+# 5-trial Suite A robustness configs varying SNR, calibration jitter, RNG seed, and two-sided inits:
+# init_names order: ["h_sed", "c_sed_top", "dc_sed", "rho_sed", "alpha_sed", "c_mud_top", "vla_tilt_deg", "tla_tilt_deg"]
+MULTISEED_CONFIGS: Dict[int, Dict[str, object]] = {
+    2026: {
+        "snr_db": 18.0, "cal_vla": 0.04, "cal_tla": 0.05, "n_snaps": 25,
+        "init_vals": [15.0, 1650.0, 28.0, 1.96, 0.42, 2010.0, 0.0, 34.0],
+    },
+    2027: {
+        "snr_db": 15.0, "cal_vla": 0.06, "cal_tla": 0.07, "n_snaps": 25,
+        "init_vals": [31.0, 1525.0, 12.0, 1.56, 0.10, 1770.0, -1.5, 51.0],
+    },
+    2028: {
+        "snr_db": 20.0, "cal_vla": 0.03, "cal_tla": 0.04, "n_snaps": 25,
+        "init_vals": [13.5, 1665.0, 35.0, 2.02, 0.48, 2040.0, 1.0, 36.0],
+    },
+    2029: {
+        "snr_db": 16.0, "cal_vla": 0.05, "cal_tla": 0.06, "n_snaps": 25,
+        "init_vals": [29.5, 1635.0, 15.0, 1.94, 0.36, 1785.0, -1.0, 49.5],
+    },
+    2030: {
+        "snr_db": 19.0, "cal_vla": 0.06, "cal_tla": 0.05, "n_snaps": 25,
+        "init_vals": [16.5, 1530.0, 32.0, 1.58, 0.12, 2025.0, 0.5, 33.5],
+    },
+}
+
+
+def compute_reference_clean_pressures(seed: int = 2026) -> Dict[str, np.ndarray]:
+    """Recompute noise-free complex pressures on fine dz=1.0m, dr=15.0m, Pade-[6/6], complex128 grid (~4s)."""
+    prior = _generate_ctd_eof_prior(seed=seed)
+    freqs = np.array([50.0, 70.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0], dtype=np.float64)
+    grid_ref = WaveguideGrid(dz=1.0, dr=15.0, z_max=360.0, r_max=4215.0, sponge_fraction=0.22)
+    z_ref = grid_ref.z_coords(torch.device("cpu"), torch.float64)
+    r_ref_np = grid_ref.r_coords(torch.device("cpu"), torch.float64)[:-1].numpy()
+    eof_z_true = np.array([-1.15, 0.80, -0.50, 0.35], dtype=np.float64)
+    c_w_ref_np = eval_ssp_2d_numpy(
+        r_ref_np, z_ref.numpy(), prior["z_eof"], prior["c_bg"], prior["eof_basis"], prior["eof_stds"], eof_z_true
+    )
+    h_bathy_ref_np = bathymetry_slope_knoll(r_ref_np)
+    h_sed_ref_np = 23.0 + 4.0 * np.cos(math.pi * r_ref_np / 4200.0)
+    c_sed_top_ref_np = 1580.0 - 20.0 * np.cos(math.pi * r_ref_np / 4200.0)
+
+    with torch.no_grad():
+        c_f, rho_f, alp_f, sponge = build_soft_layered_medium(
+            z=z_ref, c_water=torch.tensor(c_w_ref_np, dtype=torch.float64),
+            bathymetry_h=torch.tensor(h_bathy_ref_np, dtype=torch.float64),
+            h_sed=torch.tensor(h_sed_ref_np, dtype=torch.float64),
+            c_sed_top=torch.tensor(c_sed_top_ref_np, dtype=torch.float64),
+            c_sed_bot=torch.tensor(c_sed_top_ref_np + 22.0, dtype=torch.float64),
+            rho_sed=1.78, alpha_sed=0.22,
+            h_mud=800.0, c_mud_top=1880.0, c_mud_bot=1880.0 + 1364.0,
+            rho_mud=2.06, alpha_mud=0.06, c_base=5200.0, rho_base=2.66, alpha_base=0.02,
+            sponge_fraction=grid_ref.sponge_fraction,
+        )
+        solver_ref = DiffPESolver(
+            freqs, z_ref, dr=grid_ref.dr, n_steps=grid_ref.n_r,
+            c0=1500.0, n_pade=6, theta_rot=0.05, checkpoint_chunk=350, dtype=torch.complex128,
+        )
+        u_ref = solver_ref.forward_envelope(50.0, c_f, rho_f, alp_f, sponge)
+
+        vla_z_nom = np.linspace(25.0, 125.0, 21)
+        rad_vla = math.radians(3.0)
+        dz_v = vla_z_nom - vla_z_nom[0]
+        r_vla = torch.tensor(2600.0 + math.sin(rad_vla) * dz_v, dtype=torch.float64)
+        z_vla = torch.tensor(vla_z_nom[0] + math.cos(rad_vla) * dz_v, dtype=torch.float64)
+        p_vla_clean = solver_ref.sample_pressure_at_coords(u_ref, r_vla, z_vla).numpy()
+
+        tla_s_along = np.linspace(0.0, 114.0, 20)
+        rad_tla = math.radians(42.5)
+        r_tla = torch.tensor(3400.0 + math.sin(rad_tla) * tla_s_along, dtype=torch.float64)
+        z_tla = torch.tensor(148.0 - math.cos(rad_tla) * tla_s_along, dtype=torch.float64)
+        p_tla_clean = solver_ref.sample_pressure_at_coords(u_ref, r_tla, z_tla).numpy()
+
+        blind_z_nom = np.linspace(20.0, 120.0, 21)
+        p_blind_clean = solver_ref.sample_pressure_at_coords(
+            u_ref, torch.full((21,), 3950.0, dtype=torch.float64), torch.tensor(blind_z_nom, dtype=torch.float64)
+        ).numpy()
+
+    return {"p_vla_clean": p_vla_clean, "p_tla_clean": p_tla_clean, "p_blind_clean": p_blind_clean}
+
+
+def build_multiseed_synthetic_trial(
+    base_data: Dict[str, np.ndarray],
+    clean_ref: Dict[str, np.ndarray],
+    trial_seed: int,
+) -> tuple[Dict[str, np.ndarray], Dict[str, object]]:
+    """Create a synthetic benchmark copy with independent noise, calibration perturbation, and init."""
+    cfg = MULTISEED_CONFIGS[int(trial_seed)]
+    rng = np.random.default_rng(int(trial_seed))
+    vla_csdms, vla_eig_max, vla_cal_coh = _noisy_csdm(
+        clean_ref["p_vla_clean"], cal_rel=float(cfg["cal_vla"]),
+        snr_db=float(cfg["snr_db"]), n_snaps=int(cfg["n_snaps"]), rng=rng,
+    )
+    tla_csdms, tla_eig_max, tla_cal_coh = _noisy_csdm(
+        clean_ref["p_tla_clean"], cal_rel=float(cfg["cal_tla"]),
+        snr_db=float(cfg["snr_db"]), n_snaps=int(cfg["n_snaps"]), rng=rng,
+    )
+    trial_data = dict(base_data)
+    trial_data["vla_csdms"] = vla_csdms
+    trial_data["vla_eig_max"] = vla_eig_max
+    trial_data["vla_cal_coh"] = np.array(vla_cal_coh, dtype=np.float32)
+    trial_data["tla_csdms"] = tla_csdms
+    trial_data["tla_eig_max"] = tla_eig_max
+    trial_data["tla_cal_coh"] = np.array(tla_cal_coh, dtype=np.float32)
+    trial_data["init_vals"] = np.array(cfg["init_vals"], dtype=np.float32)
+
+    meta = {
+        "seed": int(trial_seed),
+        "snr_db": float(cfg["snr_db"]),
+        "cal_vla": float(cfg["cal_vla"]),
+        "cal_tla": float(cfg["cal_tla"]),
+        "vla_cal_coh": float(vla_cal_coh),
+        "tla_cal_coh": float(tla_cal_coh),
+        "init_vals": {str(k): float(v) for k, v in zip(base_data["init_names"], cfg["init_vals"])},
+    }
+    return trial_data, meta

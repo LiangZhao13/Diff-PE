@@ -19,7 +19,7 @@
 - [`data_pipelines/`](data_pipelines/): Automated downloaders and feature pipelines for **SWellEx-96 Event S5** (VLA, TLA, HLA-N, HLA-S, 51 CTDs, ETOPO2022) and **OOI Oregon Shelf (80 m) & Slope Base (2900 m)** (64 kHz hydrophones, NOAA AIS ships of opportunity, OOI ERDDAP CTDs, ETOPO2022).
 - [`diff_pe/benchmarks/`](diff_pe/benchmarks/): Zero-inverse-crime 2D synthetic slope + submarine knoll + ocean front/ISW + 3-layer seabed + tilt/calibration mismatch benchmark generator (`synthetic_env.py`).
 - [`diff_pe/baselines/`](diff_pe/baselines/): Literature baseline implementations covering vectorized real-coded `SAGA/GA + Powell` (`saga_ga.py`), weak-PDE multi-scale RFF `WavefieldPINN` (`pinn.py`), and unregularized broadband deterministic `AD-PE` (`ad_pe.py`).
-- [`experiments/`](experiments/): Reproducible Stage 1 sea-trial scripts (`run_swellex96_stage1.py`, `run_ooi_stage1.py`) and Stage 2 cross-paradigm benchmark suites (`run_synthetic_stage2.py`, `run_swellex96_bench_stage2.py`).
+- [`experiments/`](experiments/): Reproducible Stage 1 sea-trial scripts (`run_swellex96_stage1.py`, `run_ooi_stage1.py`) and Stage 2 cross-paradigm benchmark suites (`run_synthetic_stage2.py`, `run_synthetic_multiseed_stage2.py`, `run_swellex96_bench_stage2.py`).
 - [`tests/`](tests/): Solver & adjoint verification suite (`test_solver.py`) and Stage 2 benchmark/baseline smoke suite (`test_stage2_benchmarks.py`).
 
 ---
@@ -48,7 +48,14 @@ python3 -m venv .venv
 .venv/bin/python -u experiments/run_synthetic_stage2.py --method ad_pe
 .venv/bin/python -u experiments/run_synthetic_stage2.py --method diff_pe finalize
 
-# 5. Stage 2 (Suite B): Real SWellEx-96 Event S5 (VLA+TLA) Cross-Paradigm Baseline Comparison
+# 4b. Stage 2 (Suite A Multi-Seed): 5-Seed Robustness & Paired Statistical Tests
+.venv/bin/python -u experiments/run_synthetic_multiseed_stage2.py --seed 2026 2027
+.venv/bin/python -u experiments/run_synthetic_multiseed_stage2.py --seed 2028
+.venv/bin/python -u experiments/run_synthetic_multiseed_stage2.py --seed 2029
+.venv/bin/python -u experiments/run_synthetic_multiseed_stage2.py --seed 2030 finalize
+
+# 5. Stage 2 (Suite B): Real SWellEx-96 Event S5 (VLA+TLA) Per-Array Paired & Multi-Seed Benchmarks
+.venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method prior diff_pe
 .venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method saga_ga
 .venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method pinn
 .venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method ad_pe finalize

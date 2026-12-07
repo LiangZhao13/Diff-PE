@@ -15,7 +15,7 @@
   - **OOI Oregon Shelf (80 m) & Slope Base (2908 m)**: Sept 12–17, 2023 raw 64 kHz miniSEED hydrophone data, NOAA AIS ships of opportunity, OOI ERDDAP CTDs (holding out Sept 12–17 casts), ETOPO2022 bathymetry.
 - [x] Sea-trial optimization, calibration, uncertainty quantification, and artifact generation:
   - [`results/stage1/swellex96_metrics.json`](../results/stage1/swellex96_metrics.json) & [`results/stage1/swellex96_inversion_uq.png`](../results/stage1/swellex96_inversion_uq.png)
-  - [`results/stage1/ooi_metrics.json`](../results/stage1/ooi_metrics.json), [`results/stage1/ooi_shelf_slope_inversion.png`](../results/stage1/ooi_shelf_slope_inversion.png) & [`results/stage1/ooi_cross_ship_tl.png`](../results/stage1/ooi_cross_ship_tl.png)
+  - [`results/stage1/ooi_metrics.json`](../results/stage1/ooi_metrics.json), [`results/stage1/ooi_shelf_slope_inversion.png`](../results/stage1/ooi_shelf_slope_inversion.png), [`results/stage1/ooi_cross_ship_tl.png`](../results/stage1/ooi_cross_ship_tl.png) & [`results/stage1/ooi_blind_per_ship_breakdown.png`](../results/stage1/ooi_blind_per_ship_breakdown.png)
 - [x] Clean repository hygiene check (no raw binaries / `.venv` / compiled `.so` / files > 10 MB staged) and push to `origin/main`.
 
 ---
@@ -83,25 +83,34 @@ Starting from perturbed initializations (`h_sed=16.5 m`, `c_sed_top=1620 m/s`, `
 
 ## 5. Sea-Trial Results: OOI Oregon Shelf (80 m) & Slope Base (2908 m)
 
-Using purely uncalibrated AIS ships-of-opportunity recordings with unknown source levels/depths, Diff-PE jointly recovers site SSP (including a `-4 m/s` coastal cold upwelling event on Oregon Shelf purely from ship noise) and Cascadia seabed geoacoustics, delivering substantial blind cross-ship TL accuracy improvements at both continental shelf and abyssal ocean depths:
+Using purely uncalibrated AIS ships-of-opportunity recordings with unknown source levels and unknown propeller depths, Diff-PE jointly recovers site SSP (including a `-4 m/s` coastal cold upwelling event on Oregon Shelf purely from ship noise) and Cascadia seabed geoacoustics, consistently outperforming the matched CTD climatology prior at both continental shelf and abyssal depths:
 
-### Blind Cross-Ship TL Prediction, CTD SSP Reconstruction & UQ Summary
+### Environmental Inversion, SVGD Uncertainty & Zero-Shot vs Adapted Cross-Ship Generalization
 
-| Station | Runtime | Prior Blind TL RMSE / Pearson `r` | Diff-PE Blind TL Fixed `z_s` RMSE / `r` | Diff-PE Blind TL Profiled `z_s` RMSE / `r` | SSP RMSE (Prior -> Diff-PE `m/s`) | 95% HPD Cov (Std `m/s`) | Train TL (Clean / w-Res `dB`, Res RMS) |
+| Station | Runtime | SSP RMSE (Prior -> Diff-PE `m/s`) | 95% HPD Cov (Std `m/s`) | Train TL (Clean / w-Res `dB`, Res RMS) | Zero-Shot Fixed `z_s` Blind TL (Prior -> Diff-PE) | Causal Half-Track Adapted `z_s` Blind TL (Prior -> Diff-PE) | Full-Track Fitted `z_s` Blind TL (Prior -> Diff-PE) |
 |---|---|---|---|---|---|---|---|
-| **Oregon Shelf (`80 m`)** | `220.1 s` | `7.611 dB` / `0.302` | **`6.360 dB`** / `0.462` | **`5.979 dB`** / `0.486` (`z_s=10.0 m`) | `5.461 ->` **`1.467`** (`-73.1%`) | **`65.3%`** (`2.038`) | `5.347 / 5.346` (`0.1329 dB`) |
-| **Oregon Slope (`2908 m`)** | `409.4 s` | `3.620 dB` / `0.722` | **`3.303 dB`** / `0.726` | **`2.914 dB`** / `0.772` (`z_s=12.0 m`) | `0.198 ->` **`0.180`** (upper-250 m `0.555 ->` **`0.486`**) | Upper-1500 m **`57.7%`** / Full `29.9%` (`0.072`) | `2.222 / 2.217` (`0.1430 dB`) |
+| **Oregon Shelf (`80 m`)** | `236.5 s` | `5.461 ->` **`1.565`** (`-71.3%`) | **`66.7%`** (`2.034`) | `5.507 / 5.504` (`0.1422`) | `7.611 (r=0.302) ->` **`6.376`** `(r=0.470)` [Train-mean `6.168`] | `6.375 (r=0.387) ->` **`5.870`** `(r=0.449)` | `6.815 (r=0.366) ->` **`5.782`** `(r=0.510)` |
+| **Oregon Slope (`2908 m`)** | `459.5 s` | `0.198 ->` **`0.181`** (up-250m `0.555 ->` **`0.487`**) | Up-1500m **`57.7%`** / Full `29.9%` (`0.075`) | `2.221 / 2.222` (`0.1404`) | `3.620 (r=0.722) ->` **`3.271`** `(r=0.730)` [Train-mean `3.259`] | `3.723 (r=0.678) ->` **`3.168`** `(r=0.716)` | `3.247 (r=0.764) ->` **`2.895`** `(r=0.775)` |
 
-### Per-Ship Blind Generalization & Inverted Cascadia Geoacoustic Posteriors
+> **Strict Separation of Zero-Shot Transfer vs Target Adaptation**:
+> 1. **Strictly Zero-Shot (`Fixed Nom. z_s` / `Train-Mean z_s`)**: Uses *zero* observations from the held-out ship (`z_s = 5.5 m` Shelf / `7.0 m` Slope nominal, or training-ship posterior mean `6.95 m` / `7.96 m`). Diff-PE cuts blind TL RMSE by **`-1.235 dB`** on Shelf (`7.611 -> 6.376 dB`, MAE `5.838 -> 4.928 dB`, Pearson `r = 0.302 -> 0.470`) and **`-0.349 dB`** on Slope (`3.620 -> 3.271 dB`, MAE `2.613 -> 2.426 dB`), with Shelf zero-shot (`6.376 dB`) even outperforming the Prior under full-track `z_s` fitting (`6.815 dB`).
+> 2. **Causal Half-Track Adapted `z_s`**: Fits `z_s` on the first half of a blind ship track only (`10.0 m` Shelf, `12.0 m` Slope), then evaluates out-of-sample on the unseen second half, measured identically on **both** Prior and Diff-PE (`-0.505 dB` on Shelf, `-0.555 dB` on Slope; relative to matched fixed-nominal `z_s` on the second half: Shelf `6.805 -> 6.298 dB`, Slope `4.118 -> 3.663 dB`).
+> 3. **Full-Track Fitted `z_s` (Profiled Upper Bound)**: Evaluates post-hoc best-fit `z_s` across the full track for **both** Prior and Diff-PE, isolating environmental accuracy (`-1.033 dB` on Shelf, `-0.352 dB` on Slope) from nuisance ship draft uncertainty.
 
-- **Oregon Shelf Blind Ships**:
-  - `ROBERT GORDON SPROUL`: Prior `7.858 dB (r=0.230)` -> Diff-PE Fixed `6.626 dB (r=0.367)` / Profiled `6.010 dB (r=0.414)`.
-  - `PACIFIC EAGLE`: Prior `7.363 dB (r=0.374)` -> Diff-PE Fixed `6.094 dB (r=0.557)` / Profiled `5.947 dB (r=0.558)`.
-  - Shelf Geoacoustics (`MAP` / `Posterior Mean +/- Std [95% CI]`): `h_sed = 22.36 m` (`25.37 +/- 6.94`), `c_sed_top = 1535.8 m/s` (`1536.8 +/- 21.4`), `c_sed_bot` (`1557.7 +/- 25.8`), `rho_sed = 1.716` (`1.684 +/- 0.104`), `alpha_sed = 0.173` (`0.175 +/- 0.096`), `c_base = 2022.0 m/s` (`2052.6 +/- 156.7`).
-- **Oregon Slope Base Blind Ships**:
-  - `WIDE INDIA`: Prior `3.028 dB (r=0.844)` -> Diff-PE Fixed `2.854 dB (r=0.849)` / Profiled `2.788 dB (r=0.855)`.
-  - `GRAND DUKE`: Prior `4.212 dB (r=0.600)` -> Diff-PE Fixed `3.753 dB (r=0.603)` / Profiled `3.040 dB (r=0.689)`.
-  - Slope Geoacoustics (`MAP` / `Posterior Mean +/- Std [95% CI]`): `h_sed = 44.64 m` (`46.23 +/- 16.94`), `c_sed_top = 1540.8 m/s` (`1553.4 +/- 25.2`), `c_sed_bot` (`1588.7 +/- 34.5`), `rho_sed = 1.698` (`1.616 +/- 0.075`), `alpha_sed = 0.358` (`0.392 +/- 0.103`), `c_base = 2123.7 m/s` (`2038.5 +/- 84.1`).
+### Per-Ship Blind Generalization Breakdown & Cascadia Geoacoustic Posteriors
+
+| Station | Held-Out Ship (`CPA`) | Regime 1: Zero-Shot Fixed `z_s` (`Prior` vs `Diff-PE`, MAE / `r`) | Zero-Shot Train-Mean `z_s` (`Diff-PE`) | Regime 2: Causal Half-Track Eval (`Prior` vs `Diff-PE`, MAE / `r`) | Regime 3: Full-Track Fitted `z_s` (`Prior` vs `Diff-PE`, MAE / `r`) |
+|---|---|---|---|---|---|
+| **Shelf (`80 m`)** | `ROBERT GORDON SPROUL` (`1618 m`) | `7.858` (`6.051` / `0.230`) -> **`6.766`** (`5.121` / `0.374`) | **`6.301`** (`4.914` / `0.404`) | `6.747` (`5.283` / `0.264`) -> **`5.967`** (`4.687` / `0.347`) | `6.993` (`5.458` / `0.294`) -> **`5.890`** (`4.634` / `0.435`) |
+| **Shelf (`80 m`)** | `PACIFIC EAGLE` (`2965 m`) | `7.363` (`5.625` / `0.374`) -> **`5.987`** (`4.735` / `0.566`) | **`6.035`** (`4.721` / `0.560`) | `6.003` (`4.733` / `0.510`) -> **`5.774`** (`4.675` / `0.551`) | `6.637` (`5.193` / `0.439`) -> **`5.675`** (`4.596` / `0.585`) |
+| **Slope (`2908 m`)** | `WIDE INDIA` (`9955 m`) | `3.028` (`2.190` / `0.844`) -> **`2.841`** (`2.203` / `0.851`) | **`2.839`** (`2.201` / `0.851`) | `3.327` (`2.507` / `0.786`) -> **`2.901`** (`2.258` / `0.827`) | `2.784` (`2.064` / `0.863`) -> **`2.775`** (`2.169` / `0.856`) |
+| **Slope (`2908 m`)** | `GRAND DUKE` (`9163 m`) | `4.212` (`3.036` / `0.600`) -> **`3.701`** (`2.648` / `0.609`) | **`3.679`** (`2.618` / `0.612`) | `4.118` (`3.084` / `0.570`) -> **`3.434`** (`2.501` / `0.604`) | `3.710` (`2.676` / `0.665`) -> **`3.014`** (`2.229` / `0.693`) |
+
+- **Shelf Geoacoustics (`MAP` / `Posterior Mean +/- Std [95% CI]`)**: `h_sed = 22.37 m` (`24.32 +/- 6.47 [16.10, 35.90]`), `c_sed_top = 1533.9 m/s` (`1555.2 +/- 23.7 [1521.3, 1597.6]`), `c_sed_bot` (`1581.3 +/- 28.5 [1557.9, 1643.6]`), `rho_sed = 1.776` (`1.700 +/- 0.102 [1.547, 1.856]`), `alpha_sed = 0.196` (`0.163 +/- 0.082 [0.081, 0.301]`), `c_base = 1997.6 m/s` (`2011.6 +/- 144.6 [1793.5, 2206.9]`).
+- **Slope Geoacoustics (`MAP` / `Posterior Mean +/- Std [95% CI]`)**: `h_sed = 44.66 m` (`45.47 +/- 16.93 [27.42, 76.86]`), `c_sed_top = 1540.8 m/s` (`1554.8 +/- 24.8 [1531.1, 1600.5]`), `c_sed_bot` (`1590.4 +/- 33.0 [1542.0, 1635.1]`), `rho_sed = 1.699` (`1.618 +/- 0.075 [1.535, 1.755]`), `alpha_sed = 0.358` (`0.393 +/- 0.104 [0.161, 0.473]`), `c_base = 2121.8 m/s` (`2035.3 +/- 85.4 [1915.6, 2179.5]`).
+
+![OOI Shelf & Slope Environmental Inversion and Blind Summary](../results/stage1/ooi_shelf_slope_inversion.png)
+![OOI Per-Ship Blind Generalization Breakdown](../results/stage1/ooi_blind_per_ship_breakdown.png)
 
 ---
 

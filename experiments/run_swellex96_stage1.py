@@ -291,6 +291,7 @@ def run_config(
     n_svgd_particles: int = 10,
     n_svgd_iters: int = 8,
     verbose: bool = True,
+    include_scores_sf: bool = False,
 ) -> Dict:
     """Run full multi-freq continuation MAP + SVGD UQ + blind evaluations for an array subset."""
     t_start = time.time()
@@ -383,15 +384,20 @@ def run_config(
     )
     history = opt.run(stages, verbose=verbose)
 
-    def _mean_bartlett(eval_out: Dict) -> Dict[str, float]:
-        res = {}
+    def _mean_bartlett(eval_out: Dict) -> Dict[str, object]:
+        res: Dict[str, object] = {}
         all_vals = []
+        scores_sf: Dict[str, object] = {}
         for ak, v in eval_out["per_array"].items():
-            sc = torch.cat(v["scores"], dim=-1)
-            m = float(torch.mean(sc).item())
-            res[ak] = m
-            all_vals.append(sc.reshape(-1))
+            # Each v["scores"] element has shape (F_sub,); stacked yields (S, F_sub)
+            mat = torch.stack(v["scores"], dim=0)
+            res[ak] = float(torch.mean(mat).item())
+            all_vals.append(mat.reshape(-1))
+            if include_scores_sf:
+                scores_sf[ak] = mat.numpy().tolist()
         res["overall"] = float(torch.mean(torch.cat(all_vals)).item()) if all_vals else 0.0
+        if include_scores_sf:
+            res["scores_sf"] = scores_sf
         return res
 
     # Record Phase-2 residual relative energy and full Bartlett with residual BEFORE disabling
@@ -416,8 +422,11 @@ def run_config(
         lfo_eval = _eval_arrays(sys_mod, data, arrays, TRAIN_SNAP_IDX, TEST_FREQ_IDX, grid_fine, solver_test_f)
         lro_eval = _eval_arrays(sys_mod, data, arrays, TEST_SNAP_IDX, TRAIN_FREQ_IDX, grid_fine, solvers["S3_full"])
         cross_eval = None
+        cross_lro_eval = None
         if "hlan" not in arrays:
             cross_eval = _eval_arrays(sys_mod, data, ["hlan", "hlas"], TRAIN_SNAP_IDX, TRAIN_FREQ_IDX, grid_fine, solvers["S3_full"])
+            if include_scores_sf:
+                cross_lro_eval = _eval_arrays(sys_mod, data, ["hlan", "hlas"], TEST_SNAP_IDX, TRAIN_FREQ_IDX, grid_fine, solvers["S3_full"])
 
     z_eval = torch.tensor(data["z_eof"][data["z_eof"] <= 215.0], dtype=RDTYPE)
     with torch.no_grad():
@@ -597,6 +606,7 @@ def run_config(
         "bartlett_leave_freq_out": _mean_bartlett(lfo_eval),
         "bartlett_leave_range_out": _mean_bartlett(lro_eval),
         "bartlett_cross_array_hla": _mean_bartlett(cross_eval) if cross_eval is not None else None,
+        **({"bartlett_cross_array_hla_lro": _mean_bartlett(cross_lro_eval)} if cross_lro_eval is not None else {}),
         "uq": uq_summary,
         "history_tail": history[-5:] if history else [],
     }

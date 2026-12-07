@@ -119,6 +119,31 @@
 
 *图 2 · 从左到右为二维误差、按合成真值归一化的参数估计及留出 Bartlett。中图蓝色点为 Diff-PE 后验均值，横线为 95% 等尾区间。*
 
+#### 多随机种子鲁棒性与配对差异（5 组扰动试验，Seeds `2026–2030`）
+
+为检验环境扰动与初始化敏感度，在保持同一零逆犯罪真值参考场的条件下构造 5 组联合试验（`SNR ∈ [15, 20] dB`、VLA/TLA 复定标失配 `3%–7%`、地声与倾角初值分别置于真值两侧，详见 [Suite A 多种子指标](../results/stage2/synth_multiseed_metrics.json)）：
+
+| 方法 (`n=5` 试验) | 2D SSP RMSE (m/s) ↓ (`均值±标准差` / `中位 [IQR]`) | 锋面/内波 RMSE (m/s) ↓ | 二维 TL RMSE (dB) ↓ | 训练 Bartlett ↑ | LFO ↑ | LRO ↑ | $h_1$ 误差 (m) / $c_1$ 误差 (m/s) ↓ | VLA / TLA 误差 (°) ↓ | Hamilton 残差 ↓ |
+|---|---|---|---|---|---|---|---|---|---|
+| 初始先验 | `2.374 ± 0.000` / `2.374 [0.000]` | `2.955 ± 0.000` | `6.360 ± 0.250` | `0.256 ± 0.046` | `0.138 ± 0.042` | `0.381 ± 0.139` | `7.70 ± 1.26` / `63.0 ± 14.4` | `3.20 ± 1.04` / `7.90 ± 1.08` | `0.167 ± 0.014` |
+| SAGA/GA + Powell | `1.421 ± 0.103` / `1.467 [0.030]` | `1.969 ± 0.125` | `4.816 ± 0.305` | `0.831 ± 0.016` | `0.651 ± 0.014` | `0.746 ± 0.020` | **4.70 ± 5.10** / **10.4 ± 8.0** | `0.30 ± 0.18` / `0.55 ± 0.25` | `0.433 ± 0.247` |
+| Pure PINN | `2.374 ± 0.000` / `2.374 [0.000]` | `2.954 ± 0.000` | `6.378 ± 0.280` | `0.239 ± 0.036` | `0.131 ± 0.030` | `0.372 ± 0.151` | `7.57 ± 1.41` / `68.5 ± 28.5` | `3.20 ± 1.04` / `7.90 ± 1.08` | **0.009 ± 0.008** |
+| 无正则 AD-PE | `2.420 ± 0.061` / `2.404 [0.078]` | `2.844 ± 0.115` | `6.166 ± 0.400` | `0.357 ± 0.053` | `0.169 ± 0.032` | `0.412 ± 0.128` | `9.47 ± 2.08` / `58.0 ± 38.0` | `3.20 ± 1.04` / `7.90 ± 1.08` | `0.240 ± 0.160` |
+| **Diff-PE** | **1.128 ± 0.053** / **1.128 [0.026]** | **1.371 ± 0.162** | **4.524 ± 0.586** (`中位 4.217 [0.671]`) | **0.887 ± 0.036** (`中位 0.908`) | **0.760 ± 0.017** | **0.850 ± 0.016** | `6.72 ± 4.02` (`中位 4.60`) / `10.5 ± 10.9` (`中位 4.88`) | **0.076 ± 0.038** / **0.202 ± 0.143** | `0.047 ± 0.020` |
+
+| 同试验配对差异 (`Δ = Diff-PE − Baseline`) | 2D SSP RMSE (`Mean ± Std`, `Med`, 胜率, `t p` / `Wilcoxon p`) | 锋面/内波 RMSE | 2D TL RMSE | Blind LFO | Blind LRO |
+|---|---|---|---|---|---|
+| **vs 初始先验** | `-1.245 ± 0.053` (`-1.246`, `5/5`, `8.14e-7` / `0.0625`) | `-1.583 ± 0.162` (`5/5`, `2.60e-5` / `0.0625`) | `-1.836 ± 0.589` (`5/5`, `2.23e-3` / `0.0625`) | `+0.622 ± 0.044` (`5/5`, `5.78e-6` / `0.0625`) | `+0.469 ± 0.130` (`5/5`, `1.27e-3` / `0.0625`) |
+| **vs SAGA/GA** | **`-0.293 ± 0.118`** (`-0.338`, **`5/5`**, `5.19e-3` / `0.0625`) | **`-0.597 ± 0.262`** (**`5/5`**, `6.98e-3` / `0.0625`) | `-0.292 ± 0.780` (`-0.383`, `3/5`, `0.450` / `0.625`) | **`+0.109 ± 0.017`** (**`5/5`**, `1.43e-4` / `0.0625`) | **`+0.104 ± 0.033`** (**`5/5`**, `2.18e-3` / `0.0625`) |
+| **vs Pure PINN** | `-1.245 ± 0.053` (`-1.246`, `5/5`, `8.14e-7` / `0.0625`) | `-1.583 ± 0.162` (`5/5`, `2.60e-5` / `0.0625`) | `-1.854 ± 0.500` (`5/5`, `1.15e-3` / `0.0625`) | `+0.629 ± 0.036` (`5/5`, `2.50e-6` / `0.0625`) | `+0.477 ± 0.143` (`5/5`, `1.74e-3` / `0.0625`) |
+| **vs AD-PE** | `-1.292 ± 0.060` (`-1.307`, `5/5`, `1.13e-6` / `0.0625`) | `-1.473 ± 0.273` (`5/5`, `2.72e-4` / `0.0625`) | `-1.642 ± 0.711` (`5/5`, `6.67e-3` / `0.0625`) | `+0.591 ± 0.038` (`5/5`, `4.28e-6` / `0.0625`) | `+0.437 ± 0.119` (`5/5`, `1.19e-3` / `0.0625`) |
+
+Diff-PE 在全部 5 组试验的 2D SSP、ISW/锋面、LFO 与 LRO 上对所有基线均为 `5/5` 全胜（配对 `t` 检验均 `p < 0.007`，且 $n=5$ 下 Wilcoxon 最小双侧可达 $p=0.0625$），Hamilton 残差相比 SAGA/GA 降低约 `9.2×`（`0.047 ± 0.020` vs `0.433 ± 0.247`）。在极端双侧初值试验 `seed=2028`（`h1=13.5 m`）和 `seed=2029`（`h1=29.5 m`）中，现有 5 点 `h_sed` 粗扫分别选中了相邻半波长 Bragg 副瓣（`12 m` 与 `32 m`），因此 `h1` 误差均值（`6.72 ± 4.02 m`）及 2D TL（`4.524 ± 0.586 dB`，对 SAGA `3/5` 胜）受此影响出现离散，而水体声速与跨频/跨距泛化仍全面保持第一。
+
+![Suite A 5 种子多扰动鲁棒性与配对差异](../results/stage2/synth_multiseed_comparison.png)
+
+*图 3 · Suite A 5 种子多扰动鲁棒性总结：左图为场误差（含散点），中图为声场 Bartlett 泛化，右图为同试验配对增益（正值表示 Diff-PE 更优）。*
+
 ### 4.3 Suite B · SWellEx-96 Event S5 实测 VLA+TLA 对比
 
 | 项目 | 数据与评估设置 |
@@ -126,47 +151,67 @@
 | 处理后数据 | [swellex96_s5_multiarray.npz](../data/processed/swellex96_s5_multiarray.npz) 保存 13 个频点、10 个快照和四阵 CSDM。 |
 | 训练 | 21 阵元 VLA 与 22 阵元 TLA，使用第 30、46、54 分钟快照及 49、64、79、94、112、130、166、201、283 Hz。 |
 | LFO / LRO | LFO 使用训练快照上的 148、235、338、388 Hz。LRO 使用训练频率在第 35、50、61 分钟的留出快照。 |
-| 跨阵盲测 | 27 阵元 HLA-N 和 28 阵元 HLA-S 均留出，评估沿用训练快照与频率。 |
-| SSP 与参考参数 | SSP 在 1.5 km 处、0–215 m 深度与留出的 Station 5 CTD（`i9605.prn`）对照。地声使用官方参考模型，TLA 倾角参考约 43.5°。 |
+| 跨阵盲测 | 27 阵元 HLA-N 和 28 阵元 HLA-S 均留出，分别在训练快照（`HLA`）与留出快照（`HLA-LRO`）上用训练频率评估。 |
+| SSP 与参考参数 | SSP 在 1.5 km 处、0–215 m 深度与留出的 Station 5 CTD（`i9605.prn`）对照。地声使用官方参考模型（含 `L_tow=40 m` 与 `89 m` 真值对照），TLA 倾角参考约 43.5°。 |
 
-Suite B 的先验与 Diff-PE 直接沿用 Stage 1 的 VLA+TLA 归档，三种基线在 Stage 2 中按同一留出划分评估。 [Stage 1 指标](../results/stage1/swellex96_metrics.json) · [Suite B 汇总实现](../experiments/run_swellex96_bench_stage2.py)
+Suite B 中 `prior`、两个官方真值对照（`official_truth_ltow40/89`）及 `diff_pe` 均通过 `--method prior diff_pe` 在完全相同的 `(snapshot, frequency)` 网格上直接计算并记录逐频点逐快照矩阵 `scores_sf`（Diff-PE 延续 Stage 1 SVGD 后验区间，跨评估一致性误差仅 `0.0004–0.0037`）；随机基线 SAGA/GA 与 Pure PINN 另行完成了 3 随机种子（`2026–2028`）离散度测试。 [Stage 1 指标](../results/stage1/swellex96_metrics.json) · [Suite B 汇总实现](../experiments/run_swellex96_bench_stage2.py)
 
 #### SSP 与声场匹配结果
 
-| 方法 | CTD SSP RMSE (m/s) ↓ | 训练 Bartlett ↑ | LFO ↑ | LRO ↑ | 跨阵 HLA ↑ |
-|---|---:|---:|---:|---:|---:|
-| 初始先验 | **1.0848** | 0.4163 | 0.2687 | 0.3183 | 0.2980 |
-| SAGA/GA + Powell | 1.5797 | 0.6285 | 0.4006 | 0.4814 | 0.3505 |
-| Pure PINN | 1.0848 | 0.4061 | 0.2584 | 0.3034 | 0.2991 |
-| 无正则 AD-PE | 1.1269 | 0.4877 | 0.3116 | 0.3953 | 0.3405 |
-| **Diff-PE** | 1.3649 | **0.6816** | **0.4723** | **0.5620** | **0.3533** |
-
-先验与 PINN 的 CTD RMSE 四舍五入后相同，原值分别为 1.0848326 和 1.0848491 m/s。Diff-PE 相对 SAGA/GA 的 LFO、LRO 和跨阵 HLA 平均增益分别为 **+0.0717、+0.0806、+0.0027**。Diff-PE 含残差的训练 Bartlett 为 0.6848。 [Suite B 指标](../results/stage2/swellex96_bench_metrics.json)
+| 方法 | CTD SSP RMSE (m/s) ↓ | 训练 Bartlett ↑ | LFO ↑ | LRO ↑ | 跨阵 HLA ↑ | 盲快拍 HLA-LRO ↑ |
+|---|---:|---:|---:|---:|---:|---:|
+| 初始先验 | **1.0848** | 0.4163 | 0.2687 | 0.3183 | 0.2980 | 0.2799 |
+| SAGA/GA + Powell (`seed=2026`) | 1.5797 (`3s: 1.437±0.129`) | 0.6285 (`3s: 0.623±0.008`) | 0.4006 (`3s: 0.379±0.038`) | 0.4814 (`3s: 0.479±0.017`) | 0.3505 (`3s: 0.332±0.017`) | 0.3454 (`3s: 0.322±0.021`) |
+| Pure PINN (`seed=2026`) | 1.0848 (`3s: 1.085±0.000`) | 0.4061 (`3s: 0.406±0.0004`) | 0.2584 (`3s: 0.259±0.0003`) | 0.3034 (`3s: 0.304±0.0004`) | 0.2991 (`3s: 0.300±0.0009`) | 0.2801 (`3s: 0.280±0.0004`) |
+| 无正则 AD-PE | 1.1269 | 0.4877 | 0.3116 | 0.3953 | 0.3405 | 0.3171 |
+| **Diff-PE** | 1.3510 | **0.6812** (`含残差 0.6831`) | **0.4756** | **0.5583** | **0.3525** | **0.3674** |
+| *官方真值对照 ($L_{\text{tow}}=40\text{ m}$)* | *0.0000* | *0.550* | *0.362* | *0.435* | *0.348* | *0.309* |
+| *官方真值对照 ($L_{\text{tow}}=89\text{ m}$)* | *0.0000* | *0.569* | *0.372* | *0.433* | *0.339* | *0.322* |
 
 #### 逐阵 Bartlett 对照
 
-| 方法 | 训练 VLA / TLA | LFO VLA / TLA | LRO VLA / TLA | 盲测 HLA-N / HLA-S |
-|---|---:|---:|---:|---:|
-| SAGA/GA + Powell | 0.5943 / 0.6627 | 0.4816 / 0.3196 | 0.4611 / 0.5017 | 0.1453 / 0.5558 |
-| Pure PINN | 0.5379 / 0.2743 | 0.4345 / 0.0823 | 0.3812 / 0.2255 | 0.1932 / 0.4049 |
-| 无正则 AD-PE | 0.7043 / 0.2710 | 0.5481 / 0.0751 | 0.5601 / 0.2305 | 0.1941 / 0.4868 |
-| Diff-PE | 0.6793 / 0.6839 | 0.5805 / 0.3641 | 0.5602 / 0.5638 | 0.1432 / 0.5633 |
+| 方法 | 训练 VLA / TLA | LFO VLA / TLA | LRO VLA / TLA | 盲测 HLA-N / HLA-S | 盲快拍 HLA-LRO (N / S) |
+|---|---:|---:|---:|---:|---:|
+| 初始先验 | 0.5633 / 0.2693 | 0.4646 / 0.0727 | 0.4144 / 0.2222 | 0.1862 / 0.4097 | 0.2271 / 0.3591 |
+| SAGA/GA + Powell (`seed=2026`) | 0.5943 / 0.6627 | 0.4816 / 0.3196 | 0.4611 / 0.5017 | 0.1453 / 0.5558 | 0.2307 / 0.5175 |
+| Pure PINN (`seed=2026`) | 0.5379 / 0.2743 | 0.4345 / 0.0823 | 0.3812 / 0.2255 | 0.1932 / 0.4049 | 0.2291 / 0.3568 |
+| 无正则 AD-PE | **0.7043** / 0.2710 | 0.5481 / 0.0751 | **0.5601** / 0.2305 | **0.1941** / 0.4868 | 0.2177 / 0.4661 |
+| Diff-PE | 0.6761 / **0.6862** | **0.5820** / **0.3692** | 0.5552 / **0.5614** | 0.1422 / **0.5629** | **0.2412** / **0.5566** |
+| *官方真值对照 ($L_{\text{tow}}=40\text{ m}$)* | *0.615 / 0.486* | *0.470 / 0.254* | *0.468 / 0.401* | *0.192 / 0.503* | *0.230 / 0.426* |
+| *官方真值对照 ($L_{\text{tow}}=89\text{ m}$)* | *0.545 / 0.593* | *0.425 / 0.320* | *0.408 / 0.458* | *0.162 / 0.516* | *0.222 / 0.473* |
 
-Stage 2 的先验条目存有汇总值。逐阵结果显示，Diff-PE 的 HLA-S 分数最高，HLA-N 分数在四种反演方法中最低。 [Suite B 指标](../results/stage2/swellex96_bench_metrics.json)
+#### 同快拍同频点逐阵配对差异、随机基线 3 种子离散度与 `HLA-N` 物理解析
+
+在完全相同的 `(snapshot, frequency)` 索引上对逐阵配对差值 $\Delta = \text{Diff-PE} - \text{Baseline}$ 作配对检验：
+
+| 对比基准 | `Train VLA` (`n=27`) | `Train TLA` (`n=27`) | `Blind LFO` (`n=24`) | `Blind LRO` (`n=54`) | `Blind HLA-S` (`n=27`) | `Blind HLA-N` (`n=27`) | `Blind HLA Ov.` (`n=54`) | `HLA-LRO Ov.` (`n=45`) |
+|---|---|---|---|---|---|---|---|---|
+| **vs 初始先验** | `+0.1128` (`23/27`, `p=3.02e-5`) | `+0.4169` (`26/27`, `p=1.49e-7`) | `+0.2070` (`22/24`, `p=6.56e-6`) | `+0.2400` (`49/54`, `p=5.22e-10`) | **+0.1531** (`22/27`, `p=2.97e-3`) | `-0.0440` (`11/27`, `p=0.185`) | `+0.0545` (`33/54`, `p=0.149`) | **+0.0875** (`27/45`, `p=4.62e-2`) |
+| **vs SAGA/GA** | **+0.0819** (`25/27`, `p=3.73e-7`) | `+0.0235` (`17/27`, `p=0.117`) | **+0.0750** (`19/24`, `p=2.39e-4`) | **+0.0769** (`47/54`, `p=6.02e-9`) | `+0.0071` (`12/27`, `p=0.859`) | `-0.0032` (`13/27`, `p=0.804`) | `+0.0020` (`25/54`, `p=0.639`) | `+0.0220` (`25/45`, `p=0.272`) |
+| **vs Pure PINN** | **+0.1383** (`25/27`, `p=8.20e-7`) | **+0.4118** (`26/27`, `p=7.45e-8`) | **+0.2172** (`23/24`, `p=2.98e-6`) | **+0.2549** (`52/54`, `p=4.19e-10`) | **+0.1579** (`19/27`, `p=1.21e-2`) | `-0.0511` (`10/27`, `p=0.135`) | `+0.0534` (`29/54`, `p=0.304`) | **+0.0872** (`29/45`, `p=3.29e-2`) |
+| **vs AD-PE** | `-0.0282` (`12/27`, `p=0.515`) | **+0.4152** (`25/27`, `p=7.45e-8`) | **+0.1640** (`20/24`, `p=1.58e-3`) | **+0.1630** (`43/54`, `p=4.40e-5`) | `+0.0761` (`19/27`, `p=5.85e-2`) | `-0.0520` (`9/27`, `p=0.028`) | `+0.0120` (`28/54`, `p=0.949`) | `+0.0503` (`28/45`, `p=0.084`) |
+
+*(括号内报告胜率与双向 Wilcoxon 配对检验 $p$ 值。)*
+
+- **随机基线 3 种子离散度（Seeds `2026–2028`）**：`SAGA/GA` 在 3 种子上的均值±标准差为 `Train 0.623±0.008`、`LFO 0.379±0.038`、`LRO 0.479±0.017`、`HLA 0.332±0.017`（其中 `HLA-N 0.166±0.021`、`HLA-S 0.497±0.055`）、`HLA-LRO 0.322±0.021`、$h_1=29.33 \pm 8.20\text{ m}$、$L_{\text{tow}}=65.7 \pm 29.2\text{ m}$。`seed=2026` 恰是 `SAGA/GA` 在 `HLA` 上的最高种子（`0.3505`，高于均值 `0.3316`）。`Pure PINN` 在 3 种子上稳定受困于弱 PDE 残差（`Train 0.406±0.0004`、`HLA 0.300±0.0009`）。
+- **`HLA-N` 低于三基线的诚实物理解析**：
+  1. **南北水平阵分化**：在 `VLA+TLA` 跨阵盲测中，`Diff-PE` 在 `HLA-S` 取得全部方法最高（`0.5629`，高于 SAGA `0.5558` / 3s `0.4970` 及官方真值 `0.503/0.516`），显著优于先验（`p=2.97e-3`）和 PINN（`p=1.21e-2`），但在 `HLA-N` 上均值略低（`0.1422` vs SAGA `0.1453 [p=0.804]`、先验 `0.1862`、PINN `0.1932`、AD-PE `0.1941`）。
+  2. **官方真值 CPA 坍塌证明物理机制**：官方真值对照表明，在最近通过点 CPA（`t=46 min, r=710.9 m`），**精确真值自身的 `HLA-N` 也崩溃至 `0.024–0.034`**（`L_tow=40 m` 三快照 `[0.327, 0.034, 0.217]`、`L_tow=89 m` 为 `[0.267, 0.024, 0.196]`），根源在于 240.5 m 弯曲海底水平阵在近场端射过渡区对未建模的电缆 XY 弓曲和方位偏差极度敏感；且随拖缆长度从名义 `40 m` 正确收敛至真实 `~89–90 m`，真值本身在 `t=30 min` 的名义坐标 `HLA-N` 同样由 `0.327` 降至 `0.267`（总体 `0.192 -> 0.162`），代价换来 `TLA` (`0.486 -> 0.593`) 与 `HLA-S` (`0.503 -> 0.516`) 同步提高。相反，未反演 $L_{\text{tow}}$ 的先验/PINN/AD-PE 仍停留在 `40 m`。
+  3. **避开 CPA 的 `HLA-LRO` 盲快拍反超**：在留出快照（`t=35, 50, 61 min`）上，`Diff-PE` 在 **`HLA-N` (`0.2412`) 与 `HLA-S` (`0.5566`) 上双双超越全部 4 个基线**（总体 **`0.3674`** vs SAGA `0.3454` / 3s `0.3220`、AD-PE `0.3171`、PINN `0.2801`、先验 `0.2799`）。
 
 #### 地声与阵列几何点估计
 
 | 参数 | 海试参考 | 初始先验 | SAGA/GA | Pure PINN | AD-PE | Diff-PE MAP |
 |---|---:|---:|---:|---:|---:|---:|
-| 沉积层厚度 (m) | 23.50 | 16.50 | 32.25 | 17.57 | 19.83 | 25.95 |
+| 沉积层厚度 (m) | 23.50 | 16.50 | 32.25 | 17.57 | 19.83 | 26.12 |
 | 沉积层顶声速 (m/s) | 1572.4 | 1620.0 | 1589.1 | 1644.4 | 1578.4 | 1581.0 |
 | 沉积层底声速 (m/s) | 1593.0 | 1645.0 | 1632.5 | 1669.3 | 1595.9 | 1598.7 |
 | 沉积层密度 (g/cm³) | 1.760 | 1.900 | 1.973 | 1.798 | 1.945 | 1.657 |
 | 沉积层衰减 (dB/(km·Hz)) | 0.200 | 0.320 | 0.475 | 0.320 | 0.455 | 0.546 |
-| 下伏泥层顶声速 (m/s) | 1881.0 | 1960.0 | 2101.5 | 1908.9 | 1976.4 | 1920.8 |
-| TLA 倾角 (°) | ≈43.50 | 36.00 | 43.58 | 36.00 | 36.00 | 44.24 |
-| 拖缆回滞 (m) | ≈90–100 | 40.0 | 98.9 | 40.0 | 40.0 | 88.9 |
-| Hamilton 密度残差 (g/cm³) ↓ | — | — | 0.3095 | 0.0055 | 0.3120 | 0.0157 |
+| 下伏泥层顶声速 (m/s) | 1881.0 | 1960.0 | 2101.5 | 1908.9 | 1976.4 | 1919.4 |
+| TLA 倾角 (°) | ≈43.50 | 36.00 | 43.58 | 36.00 | 36.00 | 44.25 |
+| 拖缆回滞 (m) | ≈90–100 | 40.0 | 98.9 | 40.0 | 40.0 | 90.2 |
+| Hamilton 密度残差 (g/cm³) ↓ | — | 0.1594 | 0.3095 | 0.0055 | 0.3120 | 0.0157 |
 
 沉积层底声速由归档顶声速与 `dc_sed` 相加获得。Hamilton 残差衡量与经验密度关系的一致性。Diff-PE 的衰减点估计为 0.546，官方参考为 0.200。 [Suite B 指标](../results/stage2/swellex96_bench_metrics.json) · [官方地声参数的代码记录](../data_pipelines/swellex96.py)
 
@@ -188,7 +233,11 @@ Stage 2 的先验条目存有汇总值。逐阵结果显示，Diff-PE 的 HLA-S 
 
 ![Suite B 留出 CTD、地声后验及跨阵盲测结果](../results/stage2/swellex96_baselines_comparison.png)
 
-*图 3 · 左图为留出 CTD 剖面及 Diff-PE 等尾区间带，中图按参考参数归一化，右图展示四种 Bartlett 汇总。右图的声场匹配与左图的 CTD 重构误差应分别解读。*
+*图 4 · 左图为留出 CTD 剖面及 Diff-PE 等尾区间带，中图按参考参数归一化，右图展示四种 Bartlett 汇总。右图的声场匹配与左图的 CTD 重构误差应分别解读。*
+
+![Suite B 逐阵配对差异、HLA-N 诊断与多种子离散度](../results/stage2/swellex96_paired_array_diff.png)
+
+*图 5 · (A) VLA/TLA 各拆分同快拍同频点配对差；(B) 盲测 HLA-S (+) 与 HLA-N (−) 分化；(C) 官方真值在 CPA（t=46 min, r=711 m）处同样坍塌；(D) SAGA/GA 与 Pure PINN 3 种子离散度对照。*
 
 #### 两套实验的归档耗时与计数
 
@@ -208,8 +257,12 @@ Pure PINN 的验证相对 PDE 残差在 Suite A 为 **33.5%**（RMS 0.0221），
 
 Stage 1 已在同一代码库与固定划分下验证了更完整的多海区泛化边界（[`docs/HANDOFF_STAGE1.md`](HANDOFF_STAGE1.md)）：
 - **SWellEx-96 4 阵全联合 (`VLA + TLA + HLA-N + HLA-S`)**：进一步将实测 CTD SSP 误差收缩至 **`1.3104 m/s`**（SVGD 95% 等尾区间覆盖 **`75.2%`**），沉积层参数收敛至 $h_1=20.73\text{ m}$ ($20.50 \pm 3.94$)、$c_{1,\text{top}}=1568.2\text{ m/s}$ ($1573.4 \pm 6.8$)、$c_{1,\text{bot}}$ 后验均值 `1591.7 m/s`（官方真值 `1593.0 m/s`）、$\text{TLA}=44.61^\circ$、$L_{\text{tow}}=91.93\text{ m}$。
-- **OOI Oregon Shelf（`80 m` 浅海）AIS 商船机会源**：完全依靠两艘商船宽带声场盲反演捕获了 `-4 m/s` 沿岸冷涌水文异常，SSP RMSE 由先验 `5.461 m/s` 骤降至 **`1.467 m/s`（`-73.1%`，95% 等尾区间覆盖 `65.3%`）**；在完全盲测的两艘过境船（`ROBERT GORDON SPROUL`、`PACIFIC EAGLE`）上将 Profiled 传播损失 RMSE 从先验 `7.611 dB (r=0.302)` 优化至 **`5.979 dB (r=0.486)`**（固定名义震源深亦降至 `6.360 dB (r=0.462)`）。
-- **OOI Oregon Slope Base（`2908 m` 深海，14.8 km 下坡地形）AIS 商船**：全水层 SSP RMSE 降至 **`0.180 m/s`**（上 250 m 跃层由 `0.555` 降至 **`0.486 m/s`**，上 1500 m 95% 等尾区间覆盖 **`57.7%`**），在完全盲测船（`WIDE INDIA`、`GRAND DUKE`）上将 Profiled 传播损失 RMSE 从 `3.620 dB (r=0.722)` 改进为 **`2.914 dB (r=0.772)`**，联合识别半远洋沉积物特征 $h_1=44.64\text{ m}, c_1=1540.8\text{ m/s}$。
+- **OOI Oregon Shelf（`80 m` 浅海）AIS 商船机会源 —— 零样本 vs 声源深适应明确边界**：依靠两艘训练商船盲反演捕获 `-4 m/s` 冷涌水文异常，SSP RMSE 由先验 `5.461 m/s` 降至 **`1.565 m/s`（`-71.3%`，95% 等尾区间覆盖 `66.7%`）**；在两艘盲测船（`ROBERT GORDON SPROUL`, `PACIFIC EAGLE`）上同口径对照 **Prior vs Diff-PE**：
+  - *严格零样本预测（固定名义 $z_s=5.5\text{ m}$，零目标观测）*：`7.611 dB (r=0.302) ->` **`6.376 dB`** `(MAE 4.928, r=0.470)`（`-1.235 dB`；用训练船均值 $\bar{z}_s=6.95\text{ m}$ 为 `6.168 dB`）；其中 `R.G. SPROUL` `7.858 -> 6.766 dB`、`PACIFIC EAGLE` `7.363 -> 5.987 dB`。
+  - *因果前半航迹拟合 $z_s$ → 后半盲评*：`6.375 ->` **`5.870 dB`**（`-0.505 dB`）；*全航迹拟合 $\hat{z}_s=10.0\text{ m}$ 上界*：`6.815 ->` **`5.782 dB`**（`-1.033 dB`，`SPROUL` `6.993 -> 5.890`，`PACIFIC EAGLE` `6.637 -> 5.675`）。
+- **OOI Oregon Slope Base（`2908 m` 深海，14.8 km 下坡地形）AIS 商船**：全水层 SSP RMSE 降至 **`0.181 m/s`**（上 250 m 跃层由 `0.555` 降至 **`0.487 m/s`**，上 1500 m 95% 等尾区间覆盖 **`57.7%`**），在两艘盲测船（`WIDE INDIA`, `GRAND DUKE`）上同口径对照 **Prior vs Diff-PE**：
+  - *严格零样本固定 $z_s=7.0\text{ m}$*：`3.620 dB (r=0.722) ->` **`3.271 dB`** `(MAE 2.426, r=0.730)`（训练均值 $\bar{z}_s=7.96\text{ m}$ 为 `3.259 dB`；`WIDE INDIA` `3.028 -> 2.841 dB`, `GRAND DUKE` `4.212 -> 3.701 dB`）。
+  - *因果前半航迹适应 $z_s$*：`3.723 ->` **`3.168 dB`**（`-0.555 dB`）；*全航迹拟合 $\hat{z}_s=12.0\text{ m}$*：`3.247 ->` **`2.895 dB`**（`WIDE INDIA` `2.784 -> 2.775`, `GRAND DUKE` `3.710 -> 3.014`）。
 
 ---
 
@@ -219,13 +272,14 @@ Stage 1 已在同一代码库与固定划分下验证了更完整的多海区泛
 
 | 类别 | 文件路径 | 说明 |
 |---|---|---|
-| 零逆犯罪 2D 合成基准模块 | [`diff_pe/benchmarks/synthetic_env.py`](../diff_pe/benchmarks/synthetic_env.py) | 构建斜坡+海丘+锋面+ISW+三层随距海底+阵倾角/定标失配生成器和稳健 `p p^H` CSDM 构造 |
+| 零逆犯罪与多种子 2D 基准模块 | [`diff_pe/benchmarks/synthetic_env.py`](../diff_pe/benchmarks/synthetic_env.py) | 构建斜坡+海丘+锋面+ISW+三层海底生成器、`compute_reference_clean_pressures` 及 `build_multiseed_synthetic_trial`（`2026–2030`） |
 | 生成并缓存基准数据 | [`data/processed/synth_slope_front_s2.npz`](../data/processed/synth_slope_front_s2.npz) | 879.4 KB 轻量级零逆犯罪参考档案，支持全方法统一可复现评测 |
 | 文献典型基线库 | [`diff_pe/baselines/saga_ga.py`](../diff_pe/baselines/saga_ga.py), [`pinn.py`](../diff_pe/baselines/pinn.py), [`ad_pe.py`](../diff_pe/baselines/ad_pe.py) | 实数编码 SAGA/GA+Powell、多尺度 RFF+tanh 弱 PDE `WavefieldPINN`（含密度验证 PDE 残差）、无正则格点 `AD-PE` |
 | 优化器增强 | [`diff_pe/inference/optimizer.py`](../diff_pe/inference/optimizer.py) | 向后兼容参数分组 `lr_scale` 与比例余弦 `LambdaLR` 退火调度，支撑高敏感角度与深部参数联合优化 |
-| Suite A & B 基准脚本 | [`experiments/run_synthetic_stage2.py`](../experiments/run_synthetic_stage2.py), [`run_swellex96_bench_stage2.py`](../experiments/run_swellex96_bench_stage2.py) | 端到端全方法对比、层次多频延拓、SVGD/Laplace 后验及三张发表级对比图生成 |
+| Suite A & B 及多种子脚本 | [`experiments/run_synthetic_stage2.py`](../experiments/run_synthetic_stage2.py), [`run_synthetic_multiseed_stage2.py`](../experiments/run_synthetic_multiseed_stage2.py), [`run_swellex96_bench_stage2.py`](../experiments/run_swellex96_bench_stage2.py) | 单次对比、5 种子多扰动配对检验、Suite B 逐阵配对/3 种子/真值对照及全部对比图生成 |
+| OOI 逐船固定/适应评测更新 | [`experiments/run_ooi_stage1.py`](../experiments/run_ooi_stage1.py) | 对 Prior 与 Diff-PE 同口径补充零样本固定 $z_s$、训练均值、因果半程适应与全航迹拟合评测并生成逐船对比图 |
 | Stage 2 自动化测试 | [`tests/test_stage2_benchmarks.py`](../tests/test_stage2_benchmarks.py) | 4 项快速冒烟测试（零逆犯罪基准生成与 3 类文献基线梯度/前向/残差验证） |
-| Stage 2 定量归档与图件 | [`results/stage2/synth_metrics.json`](../results/stage2/synth_metrics.json), [`swellex96_bench_metrics.json`](../results/stage2/swellex96_bench_metrics.json), `results/stage2/*.png` | Suite A 与 Suite B 完整标量/场数据 JSON 与 3 张高分辨率对比图 |
+| Stage 1 & 2 定量归档与图件 | [`results/stage2/synth_metrics.json`](../results/stage2/synth_metrics.json), [`synth_multiseed_metrics.json`](../results/stage2/synth_multiseed_metrics.json), [`swellex96_bench_metrics.json`](../results/stage2/swellex96_bench_metrics.json), [`swellex96_paired_array_diff.png`](../results/stage2/swellex96_paired_array_diff.png), [`synth_multiseed_comparison.png`](../results/stage2/synth_multiseed_comparison.png), [`ooi_blind_per_ship_breakdown.png`](../results/stage1/ooi_blind_per_ship_breakdown.png) | 完整标量/配对/逐阵 JSON 与高分辨率对比图 |
 
 ### 5.2 Stage 2 复现命令（2 vCPU VM 单进程顺序运行）
 
@@ -239,7 +293,14 @@ Stage 1 已在同一代码库与固定划分下验证了更完整的多海区泛
 .venv/bin/python -u experiments/run_synthetic_stage2.py --method ad_pe
 .venv/bin/python -u experiments/run_synthetic_stage2.py --method diff_pe finalize
 
-# 3. Suite B：真实 SWellEx-96 Event S5 (VLA+TLA) 跨范式文献基线对比
+# 3. Suite A Supplement：5 随机种子多扰动鲁棒性与配对统计检验
+.venv/bin/python -u experiments/run_synthetic_multiseed_stage2.py --seed 2026 2027
+.venv/bin/python -u experiments/run_synthetic_multiseed_stage2.py --seed 2028
+.venv/bin/python -u experiments/run_synthetic_multiseed_stage2.py --seed 2029
+.venv/bin/python -u experiments/run_synthetic_multiseed_stage2.py --seed 2030 finalize
+
+# 4. Suite B：真实 SWellEx-96 Event S5 (VLA+TLA) 逐阵配对差异与 3 种子基线对比
+.venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method prior diff_pe
 .venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method saga_ga
 .venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method pinn
 .venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method ad_pe finalize
@@ -247,9 +308,9 @@ Stage 1 已在同一代码库与固定划分下验证了更完整的多海区泛
 
 ### 5.3 面向 Stage 3 消融实验（Ablation Study）的接口说明
 
-Stage 2 已验证完整模型在仿真和真海双线上的优越性；即将开展的 Stage 3 消融研究可基于 [`experiments/run_synthetic_stage2.py`](../experiments/run_synthetic_stage2.py)、[`experiments/run_swellex96_stage1.py`](../experiments/run_swellex96_stage1.py) 与 [`experiments/run_ooi_stage1.py`](../experiments/run_ooi_stage1.py) 直接隔离验证五大核心组件贡献：
+Stage 2 已验证完整模型在仿真和真海双线上的优越性，并定位了 Suite A 极端初值下 5 点 `h_sed` Bragg 粗扫步长与真海 HLA 电缆几何灵敏度两项物理细节；即将开展的 Stage 3 消融研究可基于 [`experiments/run_synthetic_stage2.py`](../experiments/run_synthetic_stage2.py)、[`experiments/run_swellex96_stage1.py`](../experiments/run_swellex96_stage1.py) 与 [`experiments/run_ooi_stage1.py`](../experiments/run_ooi_stage1.py) 直接隔离验证五大核心组件贡献：
 1. **神经隐式正则表达消融**：`Full (EOF + Range + SIREN)` vs `w/o SIREN (EOF + Range only)` vs `w/o Range/SIREN (1D Global EOF only)`；
 2. **岩石物理与先验消融**：关闭 `w_hamilton` 对反演 $\rho_1$ 漂移与后验方差收敛的影响；
 3. **失配解耦与低秩残差消融**：关闭阵列倾角/拖缆滞后学习（`Mismatch off`）以及关闭阶段 2 稀疏低秩残差（`w/o S4_decouple`）对系统误差隔离度的量化差异；
-4. **反演损失与多频层次策略消融**：去掉 `Wasserstein-1D + Env`（仅用 Bartlett）、或去掉 `Multi-freq continuation`（直接单阶段宽带优化）与阶段式 Bragg 粗扫对周波跳跃概率的统计影响；
+4. **反演损失与多频层次策略消融**：去掉 `Wasserstein-1D + Env`（仅用 Bartlett）、或去掉 `Multi-freq continuation`（直接单阶段宽带优化）与加密阶段式 Bragg 粗扫对周波跳跃概率的统计影响；
 5. **贝叶斯不确定度估计机制消融**：系统对比全物理梯度预条件 `SVGDSampler` 与局部对角 `Laplace` 在覆盖率、后验相关结构与计算成本上的差异。
