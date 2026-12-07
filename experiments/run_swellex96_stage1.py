@@ -292,9 +292,20 @@ def run_config(
     n_svgd_iters: int = 8,
     verbose: bool = True,
     include_scores_sf: bool = False,
+    ablation: Optional[Dict[str, object]] = None,
 ) -> Dict:
     """Run full multi-freq continuation MAP + SVGD UQ + blind evaluations for an array subset."""
     t_start = time.time()
+    ab = dict(ablation) if ablation is not None else {}
+    use_siren = bool(ab.get("use_siren", True))
+    range_dep = bool(ab.get("range_dependent", True))
+    w_hamilton = float(ab.get("w_hamilton", 0.80))
+    learn_mismatch = bool(ab.get("learn_mismatch", True))
+    enable_residual_s4 = bool(ab.get("enable_residual_s4", True))
+    use_w1_env = bool(ab.get("use_w1_env", True))
+    single_stage = bool(ab.get("single_stage", False))
+    laplace_only = bool(ab.get("laplace_only", False))
+
     all_freqs = data["freqs"]
     r_max_grid = 4500.0
     grid_coarse = WaveguideGrid(dz=2.0, dr=30.0, z_max=340.0, r_max=r_max_grid, sponge_fraction=0.22)
@@ -303,9 +314,21 @@ def run_config(
     z_fine = grid_fine.z_coords(torch.device("cpu"), RDTYPE)
 
     sys_mod = SWellExJointSystem(data, r_max_grid=r_max_grid, arrays=arrays, dtype=RDTYPE)
+    if not use_siren:
+        sys_mod.ssp.use_neural_residual = False
+        sys_mod.ssp.res_net = None
+    if not range_dep:
+        sys_mod.ssp.range_dependent = False
+        sys_mod.geo.set_range_dependent(False)
+    if not learn_mismatch:
+        for p in list(sys_mod.mismatch.parameters()) + [
+            sys_mod.l_tow_u, sys_mod.z_s_u, sys_mod.hlan_rot_deg, sys_mod.hlas_rot_deg, sys_mod.hlan_shift_en, sys_mod.hlas_shift_en
+        ]:
+            p.requires_grad_(False)
+
     priors = PhysicsPriors(
         w_eof=1.2, w_eof_range=0.8, w_res_norm=2.0, w_res_smooth_r=0.5, w_res_smooth_z=0.5,
-        w_hamilton=0.80, hamilton_sigma_rho=0.14, w_geo_range=0.50, w_geo_prior=0.04,
+        w_hamilton=w_hamilton, hamilton_sigma_rho=0.14, w_geo_range=0.50, w_geo_prior=0.04,
     )
 
     stage_freq_sets = {
@@ -329,9 +352,9 @@ def run_config(
 
     def _on_stage(stage: ContinuationStage) -> None:
         for ak, rm in sys_mod.residuals.items():
-            rm.set_enabled(stage.enable_residual and (ak in arrays), init_scale=0.12)
-        sys_mod.ssp.range_dependent = stage.enable_range_dep
-        sys_mod.geo.set_range_dependent(stage.enable_range_dep)
+            rm.set_enabled(stage.enable_residual and enable_residual_s4 and (ak in arrays), init_scale=0.12)
+        sys_mod.ssp.range_dependent = stage.enable_range_dep and range_dep
+        sys_mod.geo.set_range_dependent(stage.enable_range_dep and range_dep)
 
     def _eval_step(stage: ContinuationStage):
         fidx = list(stage.freq_indices)
@@ -354,28 +377,35 @@ def run_config(
         b_mean = 1.0 - float(l_bart.detach().item())
         return total, {"bartlett": b_mean, "w1": float(l_w1.detach().item()), "L_tow": float(sys_mod.l_tow().item())}
 
-    stages = [
-        ContinuationStage("S1_low", stage_freq_sets["S1_low"], n_iters=14, lr=0.06, w_w1=3.0, w_env=1.0, w_coh=1.0, enable_residual=False, enable_range_dep=False),
-        ContinuationStage("S2_mid", stage_freq_sets["S2_mid"], n_iters=12, lr=0.035, w_w1=1.5, w_env=0.6, w_coh=1.5, enable_residual=False, enable_range_dep=True),
-        ContinuationStage("S3_full", stage_freq_sets["S3_full"], n_iters=10, lr=0.02, w_w1=0.8, w_env=0.4, w_coh=2.0, enable_residual=False, enable_range_dep=True),
-        ContinuationStage("S4_decouple", stage_freq_sets["S4_decouple"], n_iters=6, lr=0.015, w_w1=0.6, w_env=0.3, w_coh=2.0, enable_residual=True, enable_range_dep=True),
-    ]
+    if single_stage:
+        stages = [
+            ContinuationStage("S3_full", stage_freq_sets["S3_full"], n_iters=42, lr=0.03, w_w1=(0.8 if use_w1_env else 0.0), w_env=(0.4 if use_w1_env else 0.0), w_coh=2.0, enable_residual=False, enable_range_dep=range_dep),
+        ]
+    else:
+        stages = [
+            ContinuationStage("S1_low", stage_freq_sets["S1_low"], n_iters=14, lr=0.06, w_w1=(3.0 if use_w1_env else 0.0), w_env=(1.0 if use_w1_env else 0.0), w_coh=1.0, enable_residual=False, enable_range_dep=False),
+            ContinuationStage("S2_mid", stage_freq_sets["S2_mid"], n_iters=12, lr=0.035, w_w1=(1.5 if use_w1_env else 0.0), w_env=(0.6 if use_w1_env else 0.0), w_coh=1.5, enable_residual=False, enable_range_dep=range_dep),
+            ContinuationStage("S3_full", stage_freq_sets["S3_full"], n_iters=10, lr=0.02, w_w1=(0.8 if use_w1_env else 0.0), w_env=(0.4 if use_w1_env else 0.0), w_coh=2.0, enable_residual=False, enable_range_dep=range_dep),
+            ContinuationStage("S4_decouple", stage_freq_sets["S4_decouple"], n_iters=6, lr=0.015, w_w1=(0.6 if use_w1_env else 0.0), w_env=(0.3 if use_w1_env else 0.0), w_coh=2.0, enable_residual=enable_residual_s4, enable_range_dep=range_dep),
+        ]
 
-    print(f"\n================ SWellEx-96 Run: arrays={arrays} ================", flush=True)
-    # Fast 5-point coarse L_tow scan on low freqs to avoid range-sidelobe trapping
+    ab_tag = f" [{ab.get('name', 'ablation')}]" if ab else ""
+    print(f"\n================ SWellEx-96 Run{ab_tag}: arrays={arrays} ================", flush=True)
+    # Fast 5-point coarse L_tow scan on low freqs to avoid range-sidelobe trapping (disabled under fixed-mismatch or single-stage ablations)
     _on_stage(stages[0])
-    cand_ltows = [20.0, 50.0, 80.0, 110.0, 140.0]
-    best_ltow, best_ltow_loss = 40.0, float("inf")
-    with torch.no_grad():
-        for lt in cand_ltows:
-            sys_mod.l_tow_u.data.fill_(math.atanh((lt - 90.0) / 130.0))
-            lv, _ = _eval_step(stages[0])
-            l_val = float(lv.item())
-            if l_val < best_ltow_loss:
-                best_ltow_loss = l_val
-                best_ltow = lt
-    sys_mod.l_tow_u.data.fill_(math.atanh((best_ltow - 90.0) / 130.0))
-    print(f"  Coarse L_tow init scan -> L_tow0={best_ltow:.1f} m (loss={best_ltow_loss:.4f})", flush=True)
+    if learn_mismatch and not single_stage:
+        cand_ltows = [20.0, 50.0, 80.0, 110.0, 140.0]
+        best_ltow, best_ltow_loss = 40.0, float("inf")
+        with torch.no_grad():
+            for lt in cand_ltows:
+                sys_mod.l_tow_u.data.fill_(math.atanh((lt - 90.0) / 130.0))
+                lv, _ = _eval_step(stages[0])
+                l_val = float(lv.item())
+                if l_val < best_ltow_loss:
+                    best_ltow_loss = l_val
+                    best_ltow = lt
+        sys_mod.l_tow_u.data.fill_(math.atanh((best_ltow - 90.0) / 130.0))
+        print(f"  Coarse L_tow init scan -> L_tow0={best_ltow:.1f} m (loss={best_ltow_loss:.4f})", flush=True)
 
     opt = MultiFreqContinuationOptimizer(
         params_fn=lambda: list(sys_mod.parameters()),
@@ -442,9 +472,8 @@ def run_config(
         tla_tilt_val = float(sys_mod.mismatch.tla_tilt_deg().item())
         l_tow_val = float(sys_mod.l_tow().item())
 
-    uq_summary = {}
-    if run_uq:
-        print(f"  Running SVGD Bayesian UQ ({n_svgd_particles} particles x {n_svgd_iters} iters)...", flush=True)
+    uq_summary: Dict[str, object] = {}
+    if run_uq or laplace_only:
         uq_params = [sys_mod.ssp.eof_z, sys_mod.geo.u_global, sys_mod.mismatch.vla_tilt_en, sys_mod.mismatch.tla_tilt_u, sys_mod.l_tow_u]
         theta_map = torch.cat([p.detach().reshape(-1) for p in uq_params])
         dim = theta_map.numel()
@@ -468,7 +497,7 @@ def run_config(
                 off += n
 
         priors_uq = PhysicsPriors(
-            w_eof=1.0, w_eof_range=0.8, w_res_norm=2.0, w_hamilton=0.80,
+            w_eof=1.0, w_eof_range=0.8, w_res_norm=2.0, w_hamilton=w_hamilton,
             hamilton_sigma_rho=0.14, w_geo_range=0.50, w_geo_prior=0.04,
         )
 
@@ -516,44 +545,64 @@ def run_config(
             g = torch.autograd.grad(nll, v)[0]
             return -nll.detach(), -g.detach()
 
-        sampler = SVGDSampler(_lp_and_grad, dim=dim, scales=scales, dtype=RDTYPE)
-        particles, svgd_info = sampler.sample(
-            theta_map, n_particles=n_svgd_particles, n_iters=n_svgd_iters, init_std=0.40, lr=0.10, verbose=verbose
-        )
-        _assign_vec(theta_map)
+        def _decode_ensemble(ens_particles: torch.Tensor) -> Tuple[np.ndarray, np.ndarray]:
+            phys_s, ssp_s = [], []
+            with torch.no_grad():
+                for p_vec in ens_particles:
+                    _assign_vec(p_vec)
+                    gg = sys_mod.geo.forward_global()
+                    vmag, _ = sys_mod.mismatch.vla_tilt_deg()
+                    phys_s.append([
+                        float(gg["h_sed"].item()),
+                        float(gg["c_sed_top"].item()),
+                        float((gg["c_sed_top"] + gg["dc_sed"]).item()),
+                        float(gg["rho_sed"].item()),
+                        float(gg["alpha_sed"].item()),
+                        float(gg["c_mud_top"].item()),
+                        float(sys_mod.mismatch.tla_tilt_deg().item()),
+                        float(vmag.item()),
+                        float(sys_mod.l_tow().item()),
+                    ])
+                    ssp_s.append(sys_mod.ssp.profile_at_range(1500.0, z_eval).numpy())
+                _assign_vec(theta_map)
+            return np.asarray(phys_s), np.asarray(ssp_s)
 
-        phys_samples = []
-        ssp_samples = []
-        with torch.no_grad():
-            for p_vec in particles:
-                _assign_vec(p_vec)
-                gg = sys_mod.geo.forward_global()
-                vmag, _ = sys_mod.mismatch.vla_tilt_deg()
-                row_p = [
-                    float(gg["h_sed"].item()),
-                    float(gg["c_sed_top"].item()),
-                    float((gg["c_sed_top"] + gg["dc_sed"]).item()),
-                    float(gg["rho_sed"].item()),
-                    float(gg["alpha_sed"].item()),
-                    float(gg["c_mud_top"].item()),
-                    float(sys_mod.mismatch.tla_tilt_deg().item()),
-                    float(vmag.item()),
-                    float(sys_mod.l_tow().item()),
-                ]
-                phys_samples.append(row_p)
-                ssp_samples.append(sys_mod.ssp.profile_at_range(1500.0, z_eval).numpy())
-            _assign_vec(theta_map)
-
-        phys_arr = np.asarray(phys_samples)  # (M, 9)
-        ssp_arr = np.asarray(ssp_samples)    # (M, N_zw)
         p_names = ["h_sed", "c_sed_top", "c_sed_bot", "rho_sed", "alpha_sed", "c_mud_top", "tla_tilt_deg", "vla_tilt_deg", "l_tow_m"]
-        p_sum = summarize_posterior(phys_arr, hpd_prob=0.95)
-        ssp_sum = summarize_posterior(ssp_arr, hpd_prob=0.95)
 
-        lap_dict = None
-        lap_mean = None
-        if compute_laplace:
-            print("  Computing diagonal Laplace cross-check on latent posterior...", flush=True)
+        if run_uq:
+            print(f"  Running SVGD Bayesian UQ ({n_svgd_particles} particles x {n_svgd_iters} iters)...", flush=True)
+            sampler = SVGDSampler(_lp_and_grad, dim=dim, scales=scales, dtype=RDTYPE)
+            particles, svgd_info = sampler.sample(
+                theta_map, n_particles=n_svgd_particles, n_iters=n_svgd_iters, init_std=0.40, lr=0.10, verbose=verbose
+            )
+            _assign_vec(theta_map)
+            phys_arr, ssp_arr = _decode_ensemble(particles)
+            p_sum = summarize_posterior(phys_arr, hpd_prob=0.95)
+            ssp_sum = summarize_posterior(ssp_arr, hpd_prob=0.95)
+            uq_summary = {
+                "svgd_info": svgd_info,
+                "param_names": p_names,
+                "posterior": {
+                    name: {
+                        "mean": float(p_sum["mean"][i]),
+                        "std": float(p_sum["std"][i]),
+                        "ci_low": float(p_sum["ci_low"][i]),
+                        "ci_high": float(p_sum["ci_high"][i]),
+                    }
+                    for i, name in enumerate(p_names)
+                },
+                "ssp_mean": ssp_sum["mean"].tolist(),
+                "ssp_ci_low": ssp_sum["ci_low"].tolist(),
+                "ssp_ci_high": ssp_sum["ci_high"].tolist(),
+                "ssp_mean_std_ms": float(np.mean(ssp_sum["std"])),
+                "ssp_95_coverage": float(np.mean((c_truth >= ssp_sum["ci_low"]) & (c_truth <= ssp_sum["ci_high"]))),
+                "laplace_latent_std_mean": None,
+                "laplace_latent_stds": None,
+            }
+
+        if compute_laplace or laplace_only:
+            print("  Computing diagonal Laplace cross-check & physical MC projection...", flush=True)
+            t_lap0 = time.time()
             lap_stds = compute_diagonal_laplace_std(_neg_log_prob, theta_map, fd_eps=1e-2)
             latent_names = (
                 [f"eof_z_{i}" for i in range(sys_mod.ssp.n_eof)]
@@ -563,26 +612,43 @@ def run_config(
             lap_dict = {nm: float(lap_stds[i].item()) for i, nm in enumerate(latent_names)}
             lap_mean = float(torch.mean(lap_stds).item())
 
-        uq_summary = {
-            "svgd_info": svgd_info,
-            "param_names": p_names,
-            "posterior": {
-                name: {
-                    "mean": float(p_sum["mean"][i]),
-                    "std": float(p_sum["std"][i]),
-                    "ci_low": float(p_sum["ci_low"][i]),
-                    "ci_high": float(p_sum["ci_high"][i]),
-                }
-                for i, name in enumerate(p_names)
-            },
-            "ssp_mean": ssp_sum["mean"].tolist(),
-            "ssp_ci_low": ssp_sum["ci_low"].tolist(),
-            "ssp_ci_high": ssp_sum["ci_high"].tolist(),
-            "ssp_mean_std_ms": float(np.mean(ssp_sum["std"])),
-            "ssp_95_coverage": float(np.mean((c_truth >= ssp_sum["ci_low"]) & (c_truth <= ssp_sum["ci_high"]))),
-            "laplace_latent_std_mean": lap_mean,
-            "laplace_latent_stds": lap_dict,
-        }
+            gen_lap = torch.Generator(device=theta_map.device).manual_seed(2026)
+            lap_noise = torch.randn((200, dim), generator=gen_lap, dtype=RDTYPE, device=theta_map.device)
+            lap_particles = theta_map.unsqueeze(0) + lap_noise * lap_stds.to(theta_map.dtype).unsqueeze(0)
+            lap_phys_arr, lap_ssp_arr = _decode_ensemble(lap_particles)
+            lap_p_sum = summarize_posterior(lap_phys_arr, hpd_prob=0.95)
+            lap_ssp_sum = summarize_posterior(lap_ssp_arr, hpd_prob=0.95)
+            lap_elapsed = float(time.time() - t_lap0)
+            lap_phys_dict = {
+                "elapsed_s": lap_elapsed,
+                "n_grad_evals": int(2 * dim),
+                "n_mc_samples": 200,
+                "param_names": p_names,
+                "posterior": {
+                    name: {
+                        "mean": float(lap_p_sum["mean"][i]),
+                        "std": float(lap_p_sum["std"][i]),
+                        "ci_low": float(lap_p_sum["ci_low"][i]),
+                        "ci_high": float(lap_p_sum["ci_high"][i]),
+                    }
+                    for i, name in enumerate(p_names)
+                },
+                "ssp_mean": lap_ssp_sum["mean"].tolist(),
+                "ssp_ci_low": lap_ssp_sum["ci_low"].tolist(),
+                "ssp_ci_high": lap_ssp_sum["ci_high"].tolist(),
+                "ssp_mean_std_ms": float(np.mean(lap_ssp_sum["std"])),
+                "ssp_95_coverage": float(np.mean((c_truth >= lap_ssp_sum["ci_low"]) & (c_truth <= lap_ssp_sum["ci_high"]))),
+                "laplace_latent_std_mean": lap_mean,
+                "laplace_latent_stds": lap_dict,
+            }
+            if run_uq:
+                uq_summary["laplace_latent_std_mean"] = lap_mean
+                uq_summary["laplace_latent_stds"] = lap_dict
+                uq_summary["laplace_physical"] = lap_phys_dict
+            else:
+                uq_summary = dict(lap_phys_dict)
+                uq_summary["laplace_physical"] = lap_phys_dict
+                uq_summary["method"] = "laplace_diagonal"
 
     elapsed = time.time() - t_start
     return {

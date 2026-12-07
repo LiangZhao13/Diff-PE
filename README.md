@@ -19,8 +19,8 @@
 - [`data_pipelines/`](data_pipelines/): Automated downloaders and feature pipelines for **SWellEx-96 Event S5** (VLA, TLA, HLA-N, HLA-S, 51 CTDs, ETOPO2022) and **OOI Oregon Shelf (80 m) & Slope Base (2900 m)** (64 kHz hydrophones, NOAA AIS ships of opportunity, OOI ERDDAP CTDs, ETOPO2022).
 - [`diff_pe/benchmarks/`](diff_pe/benchmarks/): Zero-inverse-crime 2D synthetic slope + submarine knoll + ocean front/ISW + 3-layer seabed + tilt/calibration mismatch benchmark generator (`synthetic_env.py`).
 - [`diff_pe/baselines/`](diff_pe/baselines/): Literature baseline implementations covering vectorized real-coded `SAGA/GA + Powell` (`saga_ga.py`), weak-PDE multi-scale RFF `WavefieldPINN` (`pinn.py`), and unregularized broadband deterministic `AD-PE` (`ad_pe.py`).
-- [`experiments/`](experiments/): Reproducible Stage 1 sea-trial scripts (`run_swellex96_stage1.py`, `run_ooi_stage1.py`) and Stage 2 cross-paradigm benchmark suites (`run_synthetic_stage2.py`, `run_synthetic_multiseed_stage2.py`, `run_swellex96_bench_stage2.py`).
-- [`tests/`](tests/): Solver & adjoint verification suite (`test_solver.py`) and Stage 2 benchmark/baseline smoke suite (`test_stage2_benchmarks.py`).
+- [`experiments/`](experiments/): Reproducible Stage 1 sea-trial scripts (`run_swellex96_stage1.py`, `run_ooi_stage1.py`), Stage 2 cross-paradigm benchmark suites (`run_synthetic_stage2.py`, `run_synthetic_multiseed_stage2.py`, `run_swellex96_bench_stage2.py`), and Stage 3 controlled ablation runners (`run_ablations_synth_stage3.py`, `run_ablations_real_stage3.py`).
+- [`tests/`](tests/): Solver & adjoint verification suite (`test_solver.py`), Stage 2 benchmark/baseline smoke suite (`test_stage2_benchmarks.py`), and Stage 3 ablation smoke suite (`test_stage3_ablations.py`).
 
 ---
 
@@ -30,9 +30,10 @@
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# 1. Verify solver accuracy, Wirtinger adjoint gradients & Stage 2 baseline smoke checks
+# 1. Verify solver accuracy, Wirtinger adjoint gradients & Stage 2/3 smoke checks
 .venv/bin/python tests/test_solver.py
 .venv/bin/python tests/test_stage2_benchmarks.py
+.venv/bin/python tests/test_stage3_ablations.py
 
 # 2. Stage 1: SWellEx-96 Event S5 4-Array Joint Inversion & UQ (cached data/processed/swellex96_s5_multiarray.npz)
 .venv/bin/python -u experiments/run_swellex96_stage1.py --config prior vla
@@ -59,8 +60,13 @@ python3 -m venv .venv
 .venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method saga_ga
 .venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method pinn
 .venv/bin/python -u experiments/run_swellex96_bench_stage2.py --method ad_pe finalize
+
+# 6. Stage 3: Controlled Ablations, 9-pt Bragg Scan, and SVGD vs Laplace UQ (Suite A & Real Sea Trials)
+.venv/bin/python -u experiments/run_ablations_synth_stage3.py --variant all
+.venv/bin/python -u experiments/run_ablations_real_stage3.py --suite all --variant all
 ```
 
 Detailed reports & handoffs:
 - Stage 1 Sea-Trial Verification & Modeling: [`docs/HANDOFF_STAGE1.md`](docs/HANDOFF_STAGE1.md)
 - Stage 2 Cross-Paradigm Benchmarks & Literature Comparison (中文报告): [`docs/HANDOFF_STAGE2.md`](docs/HANDOFF_STAGE2.md)
+- Stage 3 Controlled Component & UQ Ablations (中文报告): [`docs/HANDOFF_STAGE3.md`](docs/HANDOFF_STAGE3.md) · Outputs: [`results/stage3/`](results/stage3/)

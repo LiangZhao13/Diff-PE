@@ -305,11 +305,17 @@ def _eval_ships(
     }
 
 
-def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
+def run_ooi_station(
+    station_key: str,
+    npz_path: Path,
+    run_uq: bool = True,
+    ablation: Optional[Dict[str, object]] = None,
+) -> Dict[str, object]:
     """Run Stage 1 inversion, blind cross-ship TL test, and SVGD UQ for Shelf or Slope."""
     t_start = time.time()
     torch.manual_seed(2026)
     np.random.seed(2026)
+    ab = dict(ablation) if ablation is not None else {}
     data = dict(np.load(npz_path, allow_pickle=False))
     freqs = data["freqs"]
     n_ships = int(data["r_samples"].shape[0])
@@ -350,8 +356,9 @@ def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
     f_mid = active_f[: max(5, (3 * len(active_f)) // 4)]
     f_full = active_f
 
+    ab_tag = f" [{ab.get('name', 'ablation')}]" if ab else ""
     print(
-        f"\n================ OOI {station_key.upper()} Stage 1 ================\n"
+        f"\n================ OOI {station_key.upper()} Stage 1{ab_tag} ================\n"
         f"  Train ships ({len(train_idx)}): {[ship_names[i] for i in train_idx]}\n"
         f"  Blind test ships ({len(test_idx)}): {[ship_names[i] for i in test_idx]}\n"
         f"  Grid: dz={grid.dz}m (N_z={grid.n_z}), dr={grid.dr}m (N_r={grid.n_r}), z_hyd={z_hyd:.1f}m\n"
@@ -363,12 +370,12 @@ def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
     if station_key == "shelf":
         priors = PhysicsPriors(
             w_eof=0.25, w_eof_range=0.40, w_res_norm=1.5, w_res_smooth_r=0.30, w_res_smooth_z=0.30,
-            w_hamilton=0.55, hamilton_sigma_rho=0.18, w_geo_range=0.35, w_geo_prior=0.02,
+            w_hamilton=float(ab.get("w_hamilton", 0.55)), hamilton_sigma_rho=0.18, w_geo_range=0.35, w_geo_prior=0.02,
         )
     else:
         priors = PhysicsPriors(
             w_eof=0.80, w_eof_range=1.0, w_res_norm=5.0, w_res_smooth_r=0.80, w_res_smooth_z=0.80,
-            w_hamilton=0.55, hamilton_sigma_rho=0.18, w_geo_range=0.45, w_geo_prior=0.02,
+            w_hamilton=float(ab.get("w_hamilton", 0.55)), hamilton_sigma_rho=0.18, w_geo_range=0.45, w_geo_prior=0.02,
         )
 
     stage_freq_sets = {"S1_low": f_low, "S2_mid": f_mid, "S3_full": f_full, "S4_decouple": f_full}
@@ -588,58 +595,72 @@ def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
             "l_data": float(out["loss_data"].detach().item()),
         }
 
+    use_w1_grad = bool(ab.get("use_w1_grad", True))
+    enable_residual_s4 = bool(ab.get("enable_residual_s4", True))
+    single_stage_no_scan = bool(ab.get("single_stage_no_scan", False))
+
     n1, n2, n3, n4 = n_iters_cfg
     lr1, lr2, lr3, lr4 = (0.05, 0.03, 0.02, 0.015) if station_key == "shelf" else (0.025, 0.018, 0.015, 0.012)
-    stages = [
-        ContinuationStage("S1_low", f_low, n_iters=n1, lr=lr1, w_w1=12.0, w_env=0.03, w_coh=1.0, enable_residual=False, enable_range_dep=False),
-        ContinuationStage("S2_mid", f_mid, n_iters=n2, lr=lr2, w_w1=8.0, w_env=0.03, w_coh=1.0, enable_residual=False, enable_range_dep=True),
-        ContinuationStage("S3_full", f_full, n_iters=n3, lr=lr3, w_w1=5.0, w_env=0.03, w_coh=1.0, enable_residual=False, enable_range_dep=True),
-        ContinuationStage("S4_decouple", f_full, n_iters=n4, lr=lr4, w_w1=4.0, w_env=0.025, w_coh=1.0, enable_residual=True, enable_range_dep=True),
-    ]
+    if single_stage_no_scan:
+        stages = [
+            ContinuationStage(
+                "S3_full", f_full, n_iters=sum(n_iters_cfg), lr=0.03,
+                w_w1=(5.0 if use_w1_grad else 0.0), w_env=(0.03 if use_w1_grad else 0.0), w_coh=1.0,
+                enable_residual=False, enable_range_dep=True,
+            ),
+        ]
+    else:
+        stages = [
+            ContinuationStage("S1_low", f_low, n_iters=n1, lr=lr1, w_w1=(12.0 if use_w1_grad else 0.0), w_env=(0.03 if use_w1_grad else 0.0), w_coh=1.0, enable_residual=False, enable_range_dep=False),
+            ContinuationStage("S2_mid", f_mid, n_iters=n2, lr=lr2, w_w1=(8.0 if use_w1_grad else 0.0), w_env=(0.03 if use_w1_grad else 0.0), w_coh=1.0, enable_residual=False, enable_range_dep=True),
+            ContinuationStage("S3_full", f_full, n_iters=n3, lr=lr3, w_w1=(5.0 if use_w1_grad else 0.0), w_env=(0.03 if use_w1_grad else 0.0), w_coh=1.0, enable_residual=False, enable_range_dep=True),
+            ContinuationStage("S4_decouple", f_full, n_iters=n4, lr=lr4, w_w1=(4.0 if use_w1_grad else 0.0), w_env=(0.025 if use_w1_grad else 0.0), w_coh=1.0, enable_residual=enable_residual_s4, enable_range_dep=True),
+        ]
 
     _on_stage(stages[0])
-    cand_e1 = [-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5]
-    best_e1, best_e1_obj = 0.0, float("inf")
-    with torch.no_grad():
-        for e1 in cand_e1:
+    if not single_stage_no_scan:
+        cand_e1 = [-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5]
+        best_e1, best_e1_obj = 0.0, float("inf")
+        with torch.no_grad():
+            for e1 in cand_e1:
+                sys_mod.ssp.eof_z.zero_()
+                sys_mod.ssp.eof_z[0] = e1
+                o_scan = _eval_ships(
+                    sys_mod, data, train_idx, f_full, grid, solvers["S3_full"], z_hyd, h_bathy_grid,
+                    is_train=True, w_w1=(6.0 if use_w1_grad else 0.0), w_grad=(0.03 if use_w1_grad else 0.0),
+                )
+                obj = float(o_scan["loss_data"].item()) + 0.25 * priors.w_eof * 0.5 * (e1 ** 2)
+                if obj < best_e1_obj:
+                    best_e1_obj = obj
+                    best_e1 = e1
+        with torch.no_grad():
             sys_mod.ssp.eof_z.zero_()
-            sys_mod.ssp.eof_z[0] = e1
-            o_scan = _eval_ships(
-                sys_mod, data, train_idx, f_full, grid, solvers["S3_full"], z_hyd, h_bathy_grid,
-                is_train=True, w_w1=6.0, w_grad=0.03,
-            )
-            obj = float(o_scan["loss_data"].item()) + 0.25 * priors.w_eof * 0.5 * (e1 ** 2)
-            if obj < best_e1_obj:
-                best_e1_obj = obj
-                best_e1 = e1
-    with torch.no_grad():
-        sys_mod.ssp.eof_z.zero_()
-        sys_mod.ssp.eof_z[0] = best_e1
-    print(f"  Coarse EOF1 basin scan -> eof1_init={best_e1:+.2f} (obj={best_e1_obj:.3f})", flush=True)
+            sys_mod.ssp.eof_z[0] = best_e1
+        print(f"  Coarse EOF1 basin scan -> eof1_init={best_e1:+.2f} (obj={best_e1_obj:.3f})", flush=True)
 
-    c1_idx = sys_mod.geo.learnable_names.index("c_sed_top")
-    c1_lo = float(sys_mod.geo.lo_t[c1_idx].item())
-    c1_hi = float(sys_mod.geo.hi_t[c1_idx].item())
-    c1_mid = 0.5 * (c1_lo + c1_hi)
-    c1_half = 0.5 * (c1_hi - c1_lo)
-    u_c1_init = float(sys_mod.geo.u_init[c1_idx].item())
-    cand_c1 = np.linspace(c1_lo + 0.06 * (c1_hi - c1_lo), c1_hi - 0.30 * (c1_hi - c1_lo), 6)
-    best_c1, best_c1_u, best_c1_obj = c1_mid + c1_half * math.tanh(u_c1_init), u_c1_init, float("inf")
-    with torch.no_grad():
-        for c1_v in cand_c1:
-            u_v = math.atanh(max(-0.99, min(0.99, (float(c1_v) - c1_mid) / c1_half)))
-            sys_mod.geo.u_global[c1_idx] = u_v
-            o_scan = _eval_ships(
-                sys_mod, data, train_idx, f_full, grid, solvers["S3_full"], z_hyd, h_bathy_grid,
-                is_train=True, w_w1=5.0, w_grad=0.03,
-            )
-            obj = float(o_scan["loss_data"].item()) + 0.25 * priors.w_geo_prior * 0.5 * ((u_v - u_c1_init) ** 2)
-            if obj < best_c1_obj:
-                best_c1_obj = obj
-                best_c1 = float(c1_v)
-                best_c1_u = u_v
-        sys_mod.geo.u_global[c1_idx] = best_c1_u
-    print(f"  Coarse c_sed_top basin scan -> c1_init={best_c1:.1f} m/s (obj={best_c1_obj:.3f})", flush=True)
+        c1_idx = sys_mod.geo.learnable_names.index("c_sed_top")
+        c1_lo = float(sys_mod.geo.lo_t[c1_idx].item())
+        c1_hi = float(sys_mod.geo.hi_t[c1_idx].item())
+        c1_mid = 0.5 * (c1_lo + c1_hi)
+        c1_half = 0.5 * (c1_hi - c1_lo)
+        u_c1_init = float(sys_mod.geo.u_init[c1_idx].item())
+        cand_c1 = np.linspace(c1_lo + 0.06 * (c1_hi - c1_lo), c1_hi - 0.30 * (c1_hi - c1_lo), 6)
+        best_c1, best_c1_u, best_c1_obj = c1_mid + c1_half * math.tanh(u_c1_init), u_c1_init, float("inf")
+        with torch.no_grad():
+            for c1_v in cand_c1:
+                u_v = math.atanh(max(-0.99, min(0.99, (float(c1_v) - c1_mid) / c1_half)))
+                sys_mod.geo.u_global[c1_idx] = u_v
+                o_scan = _eval_ships(
+                    sys_mod, data, train_idx, f_full, grid, solvers["S3_full"], z_hyd, h_bathy_grid,
+                    is_train=True, w_w1=(5.0 if use_w1_grad else 0.0), w_grad=(0.03 if use_w1_grad else 0.0),
+                )
+                obj = float(o_scan["loss_data"].item()) + 0.25 * priors.w_geo_prior * 0.5 * ((u_v - u_c1_init) ** 2)
+                if obj < best_c1_obj:
+                    best_c1_obj = obj
+                    best_c1 = float(c1_v)
+                    best_c1_u = u_v
+            sys_mod.geo.u_global[c1_idx] = best_c1_u
+        print(f"  Coarse c_sed_top basin scan -> c1_init={best_c1:.1f} m/s (obj={best_c1_obj:.3f})", flush=True)
 
     opt = MultiFreqContinuationOptimizer(
         params_fn=lambda: list(sys_mod.parameters()),
@@ -694,110 +715,144 @@ def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
             "upper250_prior_rmse_ms": float(np.sqrt(np.mean((c_prior[m_up] - c_truth[m_up]) ** 2))),
         }
 
-    # Gradient-accelerated SVGD Bayesian UQ on [eof_z, geo.u_global]
-    n_p_uq = 10
-    n_it_uq = 8 if station_key == "shelf" else 6
-    print(f"  Running SVGD Bayesian UQ ({n_p_uq} particles x {n_it_uq} iters)...", flush=True)
-    f_uq = f_low[:3] if station_key == "slope" else f_low[: min(4, len(f_low))]
-    if station_key == "shelf":
-        grid_uq = WaveguideGrid(dz=1.25, dr=30.0, z_max=220.0, r_max=r_max_grid, sponge_fraction=0.25)
-        chunk_uq = 400
-    else:
-        grid_uq = WaveguideGrid(dz=5.0, dr=75.0, z_max=3400.0, r_max=r_max_grid, sponge_fraction=0.14)
-        chunk_uq = 250
-    z_uq = grid_uq.z_coords(torch.device("cpu"), RDTYPE)
-    r_uq_np = grid_uq.r_coords(torch.device("cpu"), RDTYPE)[:-1].numpy()
-    h_bathy_uq = torch.stack(
-        [
-            torch.tensor(np.interp(r_uq_np, data["r_bathy"], data["h_bathy"][i]), dtype=RDTYPE)
-            for i in range(n_ships)
-        ],
-        dim=0,
-    )
-    solver_uq = DiffPESolver(
-        freqs[f_uq], z_uq, dr=grid_uq.dr, n_steps=grid_uq.n_r, c0=1500.0,
-        n_pade=(4 if station_key == "slope" else 3), theta_rot=0.05, checkpoint_chunk=chunk_uq, dtype=CDTYPE,
-    )
+    if run_uq:
+        # Gradient-accelerated SVGD Bayesian UQ on [eof_z, geo.u_global]
+        n_p_uq = 10
+        n_it_uq = 8 if station_key == "shelf" else 6
+        print(f"  Running SVGD Bayesian UQ ({n_p_uq} particles x {n_it_uq} iters)...", flush=True)
+        f_uq = f_low[:3] if station_key == "slope" else f_low[: min(4, len(f_low))]
+        if station_key == "shelf":
+            grid_uq = WaveguideGrid(dz=1.25, dr=30.0, z_max=220.0, r_max=r_max_grid, sponge_fraction=0.25)
+            chunk_uq = 400
+        else:
+            grid_uq = WaveguideGrid(dz=5.0, dr=75.0, z_max=3400.0, r_max=r_max_grid, sponge_fraction=0.14)
+            chunk_uq = 250
+        z_uq = grid_uq.z_coords(torch.device("cpu"), RDTYPE)
+        r_uq_np = grid_uq.r_coords(torch.device("cpu"), RDTYPE)[:-1].numpy()
+        h_bathy_uq = torch.stack(
+            [
+                torch.tensor(np.interp(r_uq_np, data["r_bathy"], data["h_bathy"][i]), dtype=RDTYPE)
+                for i in range(n_ships)
+            ],
+            dim=0,
+        )
+        solver_uq = DiffPESolver(
+            freqs[f_uq], z_uq, dr=grid_uq.dr, n_steps=grid_uq.n_r, c0=1500.0,
+            n_pade=(4 if station_key == "slope" else 3), theta_rot=0.05, checkpoint_chunk=chunk_uq, dtype=CDTYPE,
+        )
 
-    uq_params = [sys_mod.ssp.eof_z, sys_mod.geo.u_global]
-    theta_map = torch.cat([p.detach().reshape(-1) for p in uq_params])
-    dim = theta_map.numel()
-    scales = torch.tensor([1.0] * sys_mod.ssp.n_eof + [0.40] * len(sys_mod.geo.learnable_names), dtype=RDTYPE)
+        uq_params = [sys_mod.ssp.eof_z, sys_mod.geo.u_global]
+        theta_map = torch.cat([p.detach().reshape(-1) for p in uq_params])
+        dim = theta_map.numel()
+        scales = torch.tensor([1.0] * sys_mod.ssp.n_eof + [0.40] * len(sys_mod.geo.learnable_names), dtype=RDTYPE)
 
-    def _assign_uq(vec: torch.Tensor) -> None:
-        off = 0
-        for p in uq_params:
-            n = p.numel()
-            p.data.copy_(vec[off : off + n].view_as(p))
-            off += n
+        def _assign_uq(vec: torch.Tensor) -> None:
+            off = 0
+            for p in uq_params:
+                n = p.numel()
+                p.data.copy_(vec[off : off + n].view_as(p))
+                off += n
 
-    priors_uq = PhysicsPriors(
-        w_eof=1.0, w_eof_range=0.5, w_res_norm=1.5, w_hamilton=0.55,
-        hamilton_sigma_rho=0.18, w_geo_range=0.35, w_geo_prior=0.05,
-    )
+        priors_uq = PhysicsPriors(
+            w_eof=1.0, w_eof_range=0.5, w_res_norm=1.5, w_hamilton=0.55,
+            hamilton_sigma_rho=0.18, w_geo_range=0.35, w_geo_prior=0.05,
+        )
 
-    def _lp_and_grad(vec: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        v = vec.detach().requires_grad_(True)
-        eof_v = v[: sys_mod.ssp.n_eof]
-        geo_v = v[sys_mod.ssp.n_eof :]
-        orig = (sys_mod.ssp.eof_z, sys_mod.geo.u_global)
-        del sys_mod.ssp._parameters["eof_z"]
-        del sys_mod.geo._parameters["u_global"]
-        sys_mod.ssp.eof_z = eof_v
-        sys_mod.geo.u_global = geo_v
-        try:
-            out = _eval_ships(
-                sys_mod, data, train_idx, f_uq, grid_uq, solver_uq, z_hyd, h_bathy_uq,
-                is_train=True, w_w1=6.0, w_grad=0.03,
-            )
-            l_prior, _ = priors_uq(sys_mod.ssp, sys_mod.geo, out["ssp_aux"])
-            eff_n = 1.2 * len(train_idx) * len(f_uq)
-            nll = eff_n * (out["loss_data"] / 4.0) + 1.0 * l_prior
-            g = torch.autograd.grad(nll, v)[0]
-        finally:
-            sys_mod.ssp.eof_z = orig[0]
-            sys_mod.geo.u_global = orig[1]
-        return -nll.detach(), -g.detach()
+        def _lp_and_grad(vec: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+            v = vec.detach().requires_grad_(True)
+            eof_v = v[: sys_mod.ssp.n_eof]
+            geo_v = v[sys_mod.ssp.n_eof :]
+            orig = (sys_mod.ssp.eof_z, sys_mod.geo.u_global)
+            del sys_mod.ssp._parameters["eof_z"]
+            del sys_mod.geo._parameters["u_global"]
+            sys_mod.ssp.eof_z = eof_v
+            sys_mod.geo.u_global = geo_v
+            try:
+                out = _eval_ships(
+                    sys_mod, data, train_idx, f_uq, grid_uq, solver_uq, z_hyd, h_bathy_uq,
+                    is_train=True, w_w1=6.0, w_grad=0.03,
+                )
+                l_prior, _ = priors_uq(sys_mod.ssp, sys_mod.geo, out["ssp_aux"])
+                eff_n = 1.2 * len(train_idx) * len(f_uq)
+                nll = eff_n * (out["loss_data"] / 4.0) + 1.0 * l_prior
+                g = torch.autograd.grad(nll, v)[0]
+            finally:
+                sys_mod.ssp.eof_z = orig[0]
+                sys_mod.geo.u_global = orig[1]
+            return -nll.detach(), -g.detach()
 
-    sampler = SVGDSampler(_lp_and_grad, dim=dim, scales=scales, dtype=RDTYPE)
-    particles, svgd_info = sampler.sample(theta_map, n_particles=n_p_uq, n_iters=n_it_uq, init_std=0.75, lr=0.12, verbose=True)
-    _assign_uq(theta_map)
-
-    # Decode physical posterior particles & blind test TL posterior predictive ensemble!
-    phys_samples = []
-    ssp_samples = []
-    tl_post_samples = []
-    blind0 = test_idx[0]
-    zs0_t = torch.tensor([blind_inv["per_ship"][0]["z_s_profiled_m"]], dtype=RDTYPE)
-    with torch.no_grad():
-        for p_vec in particles:
-            _assign_uq(p_vec)
-            gg = sys_mod.geo.forward_global()
-            phys_samples.append([
-                float(gg["h_sed"].item()),
-                float(gg["c_sed_top"].item()),
-                float((gg["c_sed_top"] + gg["dc_sed"]).item()),
-                float(gg["rho_sed"].item()),
-                float(gg["alpha_sed"].item()),
-                float(gg["c_base"].item()),
-            ])
-            ssp_samples.append(sys_mod.ssp.profile_at_range(0.5 * r_max_grid, z_eval_t).numpy())
-            pred_b = _eval_ships(
-                sys_mod, data, [blind0], f_full, grid, solvers["S3_full"], z_hyd, h_bathy_grid,
-                is_train=False, z_s_override=zs0_t,
-            )
-            # Store SL_hat - TL_mod directly aligned with RL_obs
-            rl_pred = (pred_b["sl_hat"][0] - pred_b["tl_mod"][0]).numpy()
-            tl_post_samples.append(rl_pred)
+        sampler = SVGDSampler(_lp_and_grad, dim=dim, scales=scales, dtype=RDTYPE)
+        particles, svgd_info = sampler.sample(theta_map, n_particles=n_p_uq, n_iters=n_it_uq, init_std=0.75, lr=0.12, verbose=True)
         _assign_uq(theta_map)
 
-    phys_arr = np.asarray(phys_samples)
-    ssp_arr = np.asarray(ssp_samples)
-    tl_arr = np.asarray(tl_post_samples)  # (M, F_full, K)
-    p_names = ["h_sed", "c_sed_top", "c_sed_bot", "rho_sed", "alpha_sed", "c_base"]
-    p_sum = summarize_posterior(phys_arr, hpd_prob=0.95)
-    ssp_sum = summarize_posterior(ssp_arr, hpd_prob=0.95)
-    tl_sum = summarize_posterior(tl_arr, hpd_prob=0.95)
+        # Decode physical posterior particles & blind test TL posterior predictive ensemble!
+        phys_samples = []
+        ssp_samples = []
+        tl_post_samples = []
+        blind0 = test_idx[0]
+        zs0_t = torch.tensor([blind_inv["per_ship"][0]["z_s_profiled_m"]], dtype=RDTYPE)
+        with torch.no_grad():
+            for p_vec in particles:
+                _assign_uq(p_vec)
+                gg = sys_mod.geo.forward_global()
+                phys_samples.append([
+                    float(gg["h_sed"].item()),
+                    float(gg["c_sed_top"].item()),
+                    float((gg["c_sed_top"] + gg["dc_sed"]).item()),
+                    float(gg["rho_sed"].item()),
+                    float(gg["alpha_sed"].item()),
+                    float(gg["c_base"].item()),
+                ])
+                ssp_samples.append(sys_mod.ssp.profile_at_range(0.5 * r_max_grid, z_eval_t).numpy())
+                pred_b = _eval_ships(
+                    sys_mod, data, [blind0], f_full, grid, solvers["S3_full"], z_hyd, h_bathy_grid,
+                    is_train=False, z_s_override=zs0_t,
+                )
+                # Store SL_hat - TL_mod directly aligned with RL_obs
+                rl_pred = (pred_b["sl_hat"][0] - pred_b["tl_mod"][0]).numpy()
+                tl_post_samples.append(rl_pred)
+            _assign_uq(theta_map)
+
+        phys_arr = np.asarray(phys_samples)
+        ssp_arr = np.asarray(ssp_samples)
+        tl_arr = np.asarray(tl_post_samples)  # (M, F_full, K)
+        p_names = ["h_sed", "c_sed_top", "c_sed_bot", "rho_sed", "alpha_sed", "c_base"]
+        p_sum = summarize_posterior(phys_arr, hpd_prob=0.95)
+        ssp_sum = summarize_posterior(ssp_arr, hpd_prob=0.95)
+        tl_sum = summarize_posterior(tl_arr, hpd_prob=0.95)
+
+        uq_dict = {
+            "svgd_info": svgd_info,
+            "posterior": {
+                nm: {
+                    "mean": float(p_sum["mean"][i]),
+                    "std": float(p_sum["std"][i]),
+                    "ci_low": float(p_sum["ci_low"][i]),
+                    "ci_high": float(p_sum["ci_high"][i]),
+                }
+                for i, nm in enumerate(p_names)
+            },
+            "ssp_mean": ssp_sum["mean"].tolist(),
+            "ssp_ci_low": ssp_sum["ci_low"].tolist(),
+            "ssp_ci_high": ssp_sum["ci_high"].tolist(),
+            "ssp_mean_std_ms": float(np.mean(ssp_sum["std"])),
+            "ssp_95_coverage": float(np.mean((c_truth >= ssp_sum["ci_low"]) & (c_truth <= ssp_sum["ci_high"]))),
+            "upper1500_ssp_95_coverage": float(np.mean((c_truth[z_eof_np[z_mask] <= 1500.0] >= ssp_sum["ci_low"][z_eof_np[z_mask] <= 1500.0]) & (c_truth[z_eof_np[z_mask] <= 1500.0] <= ssp_sum["ci_high"][z_eof_np[z_mask] <= 1500.0]))) if station_key == "slope" else None,
+        }
+        blind0_showcase = {
+            "ship_name": ship_names[blind0],
+            "r_km": (data["r_samples"][blind0] / 1000.0).tolist(),
+            "rl_obs": data["rl_obs"][blind0][f_full].tolist(),
+            "w_obs": data["weights"][blind0][f_full].tolist(),
+            "prior_pred_rl": (np.array(blind_prior["sl_first_blind_fixed"]) - np.array(blind_prior["tl_first_blind_fixed"])).tolist(),
+            "prior_pred_rl_fitted": (np.array(blind_prior["sl_first_blind"]) - np.array(blind_prior["tl_first_blind"])).tolist(),
+            "inv_pred_rl_mean": tl_sum["mean"].tolist(),
+            "inv_pred_rl_lo": tl_sum["ci_low"].tolist(),
+            "inv_pred_rl_hi": tl_sum["ci_high"].tolist(),
+        }
+    else:
+        uq_dict = {}
+        blind0_showcase = {}
 
     elapsed = time.time() - t_start
     return {
@@ -822,35 +877,8 @@ def run_ooi_station(station_key: str, npz_path: Path) -> Dict[str, object]:
         "c_prior": c_prior.tolist(),
         "c_truth": c_truth.tolist(),
         "geo_map": g_map,
-        "uq": {
-            "svgd_info": svgd_info,
-            "posterior": {
-                nm: {
-                    "mean": float(p_sum["mean"][i]),
-                    "std": float(p_sum["std"][i]),
-                    "ci_low": float(p_sum["ci_low"][i]),
-                    "ci_high": float(p_sum["ci_high"][i]),
-                }
-                for i, nm in enumerate(p_names)
-            },
-            "ssp_mean": ssp_sum["mean"].tolist(),
-            "ssp_ci_low": ssp_sum["ci_low"].tolist(),
-            "ssp_ci_high": ssp_sum["ci_high"].tolist(),
-            "ssp_mean_std_ms": float(np.mean(ssp_sum["std"])),
-            "ssp_95_coverage": float(np.mean((c_truth >= ssp_sum["ci_low"]) & (c_truth <= ssp_sum["ci_high"]))),
-            "upper1500_ssp_95_coverage": float(np.mean((c_truth[z_eof_np[z_mask] <= 1500.0] >= ssp_sum["ci_low"][z_eof_np[z_mask] <= 1500.0]) & (c_truth[z_eof_np[z_mask] <= 1500.0] <= ssp_sum["ci_high"][z_eof_np[z_mask] <= 1500.0]))) if station_key == "slope" else None,
-        },
-        "blind0_showcase": {
-            "ship_name": ship_names[blind0],
-            "r_km": (data["r_samples"][blind0] / 1000.0).tolist(),
-            "rl_obs": data["rl_obs"][blind0][f_full].tolist(),
-            "w_obs": data["weights"][blind0][f_full].tolist(),
-            "prior_pred_rl": (np.array(blind_prior["sl_first_blind_fixed"]) - np.array(blind_prior["tl_first_blind_fixed"])).tolist(),
-            "prior_pred_rl_fitted": (np.array(blind_prior["sl_first_blind"]) - np.array(blind_prior["tl_first_blind"])).tolist(),
-            "inv_pred_rl_mean": tl_sum["mean"].tolist(),
-            "inv_pred_rl_lo": tl_sum["ci_low"].tolist(),
-            "inv_pred_rl_hi": tl_sum["ci_high"].tolist(),
-        },
+        "uq": uq_dict,
+        "blind0_showcase": blind0_showcase,
         "history_tail": history[-4:] if history else [],
     }
 

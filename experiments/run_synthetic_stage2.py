@@ -486,10 +486,27 @@ def run_ad_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int
     )
 
 
-def run_diff_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: int = 2026, run_uq: bool = True) -> Dict[str, object]:
+def run_diff_pe_method(
+    data: Dict[str, np.ndarray],
+    grid: WaveguideGrid,
+    seed: int = 2026,
+    run_uq: bool = True,
+    ablation: Optional[Dict[str, object]] = None,
+    save_map_path: Optional[Path] = None,
+) -> Dict[str, object]:
     t_start = time.time()
     torch.manual_seed(seed)
     np.random.seed(seed)
+    ab = dict(ablation) if ablation is not None else {}
+    use_siren = bool(ab.get("use_siren", True))
+    range_dep = bool(ab.get("range_dependent", True))
+    w_hamilton = float(ab.get("w_hamilton", 0.50))
+    learn_mismatch = bool(ab.get("learn_mismatch", True))
+    enable_residual_s4 = bool(ab.get("enable_residual_s4", True))
+    use_w1_env = bool(ab.get("use_w1_env", True))
+    single_stage = bool(ab.get("single_stage", False))
+    h1_scan_cands = [float(x) for x in ab.get("h1_scan_cands", [12.0, 17.0, 22.0, 27.0, 32.0])]
+
     all_freqs = data["freqs"]
     f_tr = data["train_freq_idx"]
     z = grid.z_coords(torch.device("cpu"), RDTYPE)
@@ -499,13 +516,13 @@ def run_diff_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: i
 
     ssp = PhysicsRegularizedSSP(
         data["z_eof"], data["c_bg"], data["eof_basis"], data["eof_stds"],
-        r_max=4200.0, z_max_water=210.0, range_dependent=True, n_range_modes=2,
-        use_neural_residual=True, max_res_ms=5.0, dtype=RDTYPE,
+        r_max=4200.0, z_max_water=210.0, range_dependent=range_dep, n_range_modes=2,
+        use_neural_residual=use_siren, max_res_ms=5.0, dtype=RDTYPE,
     )
-    geo = GeoacousticFieldINR(_geo_spec_from_data(data), r_max=4200.0, range_dependent=True, n_range_modes=2, dtype=RDTYPE)
+    geo = GeoacousticFieldINR(_geo_spec_from_data(data), r_max=4200.0, range_dependent=range_dep, n_range_modes=2, dtype=RDTYPE)
     mismatch = StructuredArrayMismatch(
         vla_tilt_init_deg=inits["vla_tilt_deg"], tla_tilt_init_deg=inits["tla_tilt_deg"],
-        tla_tilt_bounds_deg=(25.0, 70.0), learn_vla_tilt=True, learn_tla_tilt=True, dtype=RDTYPE,
+        tla_tilt_bounds_deg=(25.0, 70.0), learn_vla_tilt=learn_mismatch, learn_tla_tilt=learn_mismatch, dtype=RDTYPE,
     )
     mismatch.tla_az_offset_deg.requires_grad_(False)
     res_vla = SparseLowRankResidual(len(all_freqs), len(data["vla_depths"]), rank=2, dtype=RDTYPE)
@@ -513,7 +530,7 @@ def run_diff_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: i
 
     priors = PhysicsPriors(
         w_eof=0.70, w_eof_range=0.45, w_res_norm=0.45, w_res_smooth_r=0.25, w_res_smooth_z=0.25,
-        w_hamilton=0.50, hamilton_sigma_rho=0.14, w_geo_range=0.40, w_geo_prior=0.005,
+        w_hamilton=w_hamilton, hamilton_sigma_rho=0.14, w_geo_range=0.40, w_geo_prior=0.005,
     )
 
     stage_freq_sets = {
@@ -589,42 +606,55 @@ def run_diff_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: i
         return total, {"bartlett": float(0.5 * (sv.mean() + st.mean()).item()), "tla_tilt": float(mismatch.tla_tilt_deg().detach().item())}
 
     def _on_stage(stage: ContinuationStage) -> None:
-        res_vla.set_enabled(stage.enable_residual, init_scale=0.12)
-        res_tla.set_enabled(stage.enable_residual, init_scale=0.12)
-        ssp.range_dependent = stage.enable_range_dep
-        geo.set_range_dependent(stage.enable_range_dep)
+        res_vla.set_enabled(stage.enable_residual and enable_residual_s4, init_scale=0.12)
+        res_tla.set_enabled(stage.enable_residual and enable_residual_s4, init_scale=0.12)
+        ssp.range_dependent = stage.enable_range_dep and range_dep
+        geo.set_range_dependent(stage.enable_range_dep and range_dep)
         stage_state["freeze_geo"] = (stage.name == "S1_low")
         stage_state["freeze_alpha"] = (stage.name in ("S1_low", "S2_mid"))
         geo.u_global.requires_grad_(not stage_state["freeze_geo"])
         if stage.name == "S2_mid":
             lo_v, hi_v = float(geo.lo_t[h1_idx]), float(geo.hi_t[h1_idx])
             mid, half = 0.5 * (lo_v + hi_v), 0.5 * (hi_v - lo_v)
-            cands = [12.0, 17.0, 22.0, 27.0, 32.0]
             s_scan = ContinuationStage(
-                "S1_low", [0, 1, 2], n_iters=1, w_w1=2.0, w_env=1.0, w_coh=1.5,
+                "S1_low", [0, 1, 2], n_iters=1, w_w1=(2.0 if use_w1_env else 0.0), w_env=(1.0 if use_w1_env else 0.0), w_coh=1.5,
                 enable_residual=False, enable_range_dep=False,
             )
             ssp.range_dependent = False
             geo.set_range_dependent(False)
             best_h, best_l = 15.0, float("inf")
             with torch.no_grad():
-                for hv in cands:
+                for hv in h1_scan_cands:
                     geo.u_global.data[h1_idx] = math.atanh((hv - mid) / half)
                     lv, m = _eval_step(s_scan)
                     print(f"    [h1 scan] h1={hv:4.1f}m -> loss={lv.item():.4f}, bart={m['bartlett']:.4f}", flush=True)
                     if lv.item() < best_l:
                         best_l, best_h = float(lv.item()), hv
                 geo.u_global.data[h1_idx] = math.atanh((best_h - mid) / half)
-            ssp.range_dependent = stage.enable_range_dep
-            geo.set_range_dependent(stage.enable_range_dep)
+            ssp.range_dependent = stage.enable_range_dep and range_dep
+            geo.set_range_dependent(stage.enable_range_dep and range_dep)
             print(f"  -> Selected coarse h1={best_h:.1f}m", flush=True)
 
-    stages = [
-        ContinuationStage("S1_low", [0, 1, 2], n_iters=10, lr=0.070, w_w1=3.0, w_env=1.0, w_coh=1.0, enable_residual=False, enable_range_dep=False),
-        ContinuationStage("S2_mid", [0, 1, 2, 3], n_iters=20, lr=0.050, w_w1=2.0, w_env=0.8, w_coh=1.6, enable_residual=False, enable_range_dep=False),
-        ContinuationStage("S3_full", f_tr.tolist(), n_iters=20, lr=0.035, w_w1=0.8, w_env=0.4, w_coh=2.0, enable_residual=False, enable_range_dep=True),
-        ContinuationStage("S4_decouple", f_tr.tolist(), n_iters=8, lr=0.015, w_w1=0.6, w_env=0.3, w_coh=2.0, enable_residual=True, enable_range_dep=True),
-    ]
+    w1_s1 = 3.0 if use_w1_env else 0.0
+    env_s1 = 1.0 if use_w1_env else 0.0
+    w1_s2 = 2.0 if use_w1_env else 0.0
+    env_s2 = 0.8 if use_w1_env else 0.0
+    w1_s3 = 0.8 if use_w1_env else 0.0
+    env_s3 = 0.4 if use_w1_env else 0.0
+    w1_s4 = 0.6 if use_w1_env else 0.0
+    env_s4 = 0.3 if use_w1_env else 0.0
+
+    if single_stage:
+        stages = [
+            ContinuationStage("S3_full", f_tr.tolist(), n_iters=58, lr=0.035, w_w1=w1_s3, w_env=env_s3, w_coh=2.0, enable_residual=False, enable_range_dep=range_dep),
+        ]
+    else:
+        stages = [
+            ContinuationStage("S1_low", [0, 1, 2], n_iters=10, lr=0.070, w_w1=w1_s1, w_env=env_s1, w_coh=1.0, enable_residual=False, enable_range_dep=False),
+            ContinuationStage("S2_mid", [0, 1, 2, 3], n_iters=20, lr=0.050, w_w1=w1_s2, w_env=env_s2, w_coh=1.6, enable_residual=False, enable_range_dep=False),
+            ContinuationStage("S3_full", f_tr.tolist(), n_iters=20, lr=0.035, w_w1=w1_s3, w_env=env_s3, w_coh=2.0, enable_residual=False, enable_range_dep=range_dep),
+            ContinuationStage("S4_decouple", f_tr.tolist(), n_iters=8, lr=0.015, w_w1=w1_s4, w_env=env_s4, w_coh=2.0, enable_residual=enable_residual_s4, enable_range_dep=range_dep),
+        ]
 
     param_groups = [
         {"params": [mismatch.vla_tilt_en], "lr_scale": 4.0},
@@ -640,7 +670,8 @@ def run_diff_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: i
             "lr_scale": 0.9,
         },
     ]
-    print("\n================ [Suite A] Diff-PE (Ours) Joint Inversion + UQ ================", flush=True)
+    tag_lbl = ab.get("name", "Full") if ab else "Full"
+    print(f"\n================ [Suite A] Diff-PE ({tag_lbl}) Joint Inversion + UQ ================", flush=True)
     opt = MultiFreqContinuationOptimizer(params_fn=lambda: param_groups, eval_step_fn=_eval_step, on_stage_start=_on_stage)
     opt.run(stages, verbose=True)
     geo.u_global.requires_grad_(True)
@@ -653,11 +684,24 @@ def run_diff_pe_method(data: Dict[str, np.ndarray], grid: WaveguideGrid, seed: i
         tla_tilt_map = float(mismatch.tla_tilt_deg().item())
 
     metrics = _evaluate_method_metrics(
-        "diff_pe", data, grid, ssp, geo,
+        "diff_pe" if not ab else str(ab.get("name", "diff_pe")), data, grid, ssp, geo,
         vla_tilt_deg_val=vla_tilt_signed_map, tla_tilt_deg_val=tla_tilt_map,
         res_vla=res_vla, res_tla=res_tla,
         elapsed_s=float(time.time() - t_start), n_forward_evals=int(n_fwd_evals),
     )
+    if ab:
+        metrics["ablation"] = ab
+
+    if save_map_path is not None:
+        save_map_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({
+            "ssp": ssp.state_dict(),
+            "geo": geo.state_dict(),
+            "mismatch": mismatch.state_dict(),
+            "vla_tilt_signed_map": vla_tilt_signed_map,
+            "tla_tilt_map": tla_tilt_map,
+            "metrics": {k: v for k, v in metrics.items() if k != "ssp_anom_2d"},
+        }, save_map_path)
 
     res_vla.set_enabled(False)
     res_tla.set_enabled(False)
